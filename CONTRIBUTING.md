@@ -4,6 +4,8 @@ Thanks for contributing. This keeps pi-pilot small and its behaviour testable.
 
 ## Report bugs
 
+For security problems, follow [SECURITY.md](SECURITY.md) instead of opening an issue.
+
 Open an issue with:
 - the output of `pi-pilot version`;
 - your OS;
@@ -13,7 +15,7 @@ Never paste API keys or private code. Check `~/.pi-pilot/logs` excerpts before s
 
 ## Branch and commits
 
-Branch from `main`. Use conventional commits, because release-please builds releases from them.
+Branch from `dev` and open the pull request against `dev`. `main` only receives releases. Use conventional commits, because release-please builds releases from them.
 
 ## Tests
 

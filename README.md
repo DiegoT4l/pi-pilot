@@ -15,6 +15,14 @@ Nothing is installed into your repositories. Workers only create local `agent/<w
 ## Quick start
 
 ```bash
+curl -fsSL https://raw.githubusercontent.com/DiegoT4l/pi-pilot/main/get.sh | bash
+```
+
+This clones the latest release into `~/.local/share/pi-pilot` and runs `install.sh`. Run it again to update and repair the install. Options go after `bash -s --`, for example `--skip-auth`.
+
+To read the code first, install from a clone:
+
+```bash
 git clone https://github.com/DiegoT4l/pi-pilot.git ~/.local/share/pi-pilot
 cd ~/.local/share/pi-pilot
 ./install.sh --dry-run   # preview
@@ -268,6 +276,7 @@ Run `spawn`/`wait`/`clean` from inside the target git repository (or pass `--rep
 | Variable | Default |
 |---|---|
 | `PI_PILOT_HOME` | `~/.pi-pilot` |
+| `PI_PILOT_INSTALL_DIR` | `~/.local/share/pi-pilot` (`get.sh`) |
 | `PI_PILOT_LIMITS` | `5,10,13`: default turn limits (warn, cut, kill), minutes or `N[sm]`, or `off` |
 | `PI_PILOT_CONTRACT` | `~/.claude/skills/pi-pilot/worker-contract.md` |
 | `PI_PILOT_REPO_DIR` | Clone path from `~/.pi-pilot/install.env`, else derived from the launcher location |
@@ -301,6 +310,7 @@ skill/pi-pilot/task-template.md
 skill/pi-pilot/research-template.md
 scripts/post-update                migration step run after update
 install.sh                         installer / uninstaller
+get.sh                             one-line installer: clones the latest release and runs install.sh
 tests/run.sh, tests/fake-pi        launcher regression tests
 tests/models-test.sh               model library tests
 tests/ratings-test.sh              ratings library tests
@@ -348,7 +358,7 @@ The launcher tests use a fake `pi` (no model calls, no cost) and a throwaway `PI
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+See [CONTRIBUTING.md](CONTRIBUTING.md). To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
 ## License
 
