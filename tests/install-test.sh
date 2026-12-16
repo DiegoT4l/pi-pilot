@@ -13,7 +13,7 @@ WORK=$(cd "$WORK" && pwd -P)
 trap 'rm -rf "$WORK"' EXIT
 
 # Never let caller overrides point the installer at real config.
-unset PI_PILOT_BIN_DIR CLAUDE_CONFIG_DIR PI_CODING_AGENT_DIR PI_PILOT_HOME PI_PILOT_KEYCHAIN_SERVICE
+unset PI_PILOT_BIN_DIR PI_PILOT_INSTALL_DIR PI_PILOT_REPO_URL PI_PILOT_REPO_DIR CLAUDE_CONFIG_DIR PI_CODING_AGENT_DIR PI_PILOT_HOME PI_PILOT_KEYCHAIN_SERVICE
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 
 FAKE="$WORK/fakebin"
@@ -160,6 +160,103 @@ new_home
 inst --copy; inst --post-update
 check "post-update keeps copy mode" "MODE=copy" "$(sed -n 2p "$H/.pi-pilot/install.env")"
 check "post-update keeps the copy" no "$([ -L "$H/.local/bin/pi-pilot" ] && echo yes || echo no)"
+
+echo "== get.sh"
+# Build a local source repository: latest release v0.9.0, then an unreleased commit.
+rm -rf "$WORK/src"
+mkdir -p "$WORK/src"
+for f in bin lib skill roles extensions scripts install.sh models.default.conf VERSION; do
+  cp -R "$REPO_DIR/$f" "$WORK/src/"
+done
+( cd "$WORK/src"
+  git init -q -b main
+  git -c user.name=t -c user.email=t@t add -A
+  git -c user.name=t -c user.email=t@t commit -q -m init
+  git tag v0.9.0
+  echo UNRELEASED > UNRELEASED
+  git -c user.name=t -c user.email=t@t add -A
+  git -c user.name=t -c user.email=t@t commit -q -m unreleased
+  git tag v9.9.9-rc1
+)
+# get() runs the one-line installer from a throwaway HOME against the local source repo.
+# PI_PILOT_REPO_URL / PI_PILOT_INSTALL_DIR may be overridden on the call.
+get() {
+  HOME="$H" SHELL=/bin/zsh PATH="$FAKE:$BASE_PATH" \
+    PI_PILOT_REPO_URL="${PI_PILOT_REPO_URL:-$WORK/src}" \
+    PI_PILOT_INSTALL_DIR="${PI_PILOT_INSTALL_DIR:-$H/.local/share/pi-pilot}" \
+    bash -s -- "$@" < "$REPO_DIR/get.sh" >"$WORK/last.log" 2>&1
+}
+
+# 1. Fresh install clones the latest release and runs install.sh.
+new_home
+echo '{"permissions":{"allow":["x"]},"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"other-hook"}]}]}}' > "$H/.claude/settings.json"
+get
+check "get fresh exit 0" 0 "$?"
+check "get launcher linked" "$H/.local/share/pi-pilot/bin/pi-pilot" "$(readlink "$H/.local/bin/pi-pilot")"
+check "get UNRELEASED absent" no "$([ -f "$H/.local/share/pi-pilot/UNRELEASED" ] && echo yes || echo no)"
+check "get clone on main" main "$(git -C "$H/.local/share/pi-pilot" symbolic-ref --short HEAD)"
+check "get no tmp left" 0 "$(find "$H/.local/share" -name 'pi-pilot.tmp.*' | wc -l | tr -d ' ')"
+
+# 2. Second run registers our hook exactly once.
+get
+check "get second run exit 0" 0 "$?"
+check "get one SessionStart hook" 1 "$(jq "$ours | length" "$H/.claude/settings.json")"
+
+# 3. New release is picked up on the next run.
+( cd "$WORK/src" && git tag v0.10.0 )
+get
+check "get new release exit 0" 0 "$?"
+check "get picked up release" yes "$([ -f "$H/.local/share/pi-pilot/UNRELEASED" ] && echo yes || echo no)"
+
+# 4. A pinned clone is not force-updated.
+git -C "$H/.local/share/pi-pilot" checkout -q --detach v0.9.0
+get
+check "get pinned exit 0" 0 "$?"
+check "get pinned stays on v0.9.0" v0.9.0 "$(git -C "$H/.local/share/pi-pilot" describe --tags --exact-match HEAD 2>/dev/null)"
+check "get pinned not updated" yes "$(grep -q 'not updated' "$WORK/last.log" && echo yes || echo no)"
+
+# 5. Arguments reach install.sh.
+new_home
+get --skip-hook
+check "get skip-hook exit 0" 0 "$?"
+check "get skip-hook no hook" null "$(jq -c .hooks "$H/.claude/settings.json" 2>/dev/null)"
+
+# 6. Dry run changes nothing.
+new_home
+get --dry-run
+check "get dry-run exit 0" 0 "$?"
+check "get dry-run no clone" no "$([ -e "$H/.local/share/pi-pilot" ] && echo yes || echo no)"
+
+# 7. Uninstall on a fresh home fails.
+new_home
+get --uninstall
+check "get uninstall exit 65" 65 "$?"
+
+# 8. An existing non-clone directory is refused.
+new_home
+mkdir -p "$H/.local/share/pi-pilot"
+echo keep > "$H/.local/share/pi-pilot/keep"
+get
+check "get bad dir exit 65" 65 "$?"
+check "get bad dir keep intact" keep "$(cat "$H/.local/share/pi-pilot/keep")"
+
+# 9. A clone failure leaves nothing installed.
+new_home
+PI_PILOT_REPO_URL="$WORK/none" get
+check "get clone fail exit 65" 65 "$?"
+check "get clone fail nothing installed" 0 "$(find "$H/.local/share" -name 'pi-pilot*' | wc -l | tr -d ' ')"
+
+# 10. A partial download runs nothing.
+new_home
+sed '$d' "$REPO_DIR/get.sh" | HOME="$H" SHELL=/bin/zsh PATH="$FAKE:$BASE_PATH" PI_PILOT_REPO_URL="$WORK/src" bash >"$WORK/last.log" 2>&1
+check "get partial exit 0" 0 "$?"
+head -n 30 "$REPO_DIR/get.sh" | HOME="$H" SHELL=/bin/zsh PATH="$FAKE:$BASE_PATH" PI_PILOT_REPO_URL="$WORK/src" bash >"$WORK/last.log" 2>&1
+check "get partial no clone" no "$([ -e "$H/.local" ] && echo yes || echo no)"
+
+# 11. A relative PI_PILOT_INSTALL_DIR is refused.
+new_home
+PI_PILOT_INSTALL_DIR=rel get
+check "get relative dir exit 65" 65 "$?"
 
 echo
 echo "pass=$pass fail=$fail"
