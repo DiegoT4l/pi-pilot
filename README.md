@@ -15,15 +15,21 @@ Nothing is installed into your repositories. Workers only create local `agent/<w
 ## Quick start
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/DiegoT4l/pi-pilot/main/get.sh | bash
+curl -fsSL https://github.com/t4l-corps/pi-pilot/raw/main/get.sh | bash
 ```
 
 This clones the latest release into `~/.local/share/pi-pilot` and runs `install.sh`. Run it again to update and repair the install. Options go after `bash -s --`, for example `--skip-auth`.
 
+Each release also ships the installer as an asset, so you can use the published script instead of the one on `main`:
+
+```bash
+curl -fsSL https://github.com/t4l-corps/pi-pilot/releases/latest/download/get.sh | bash
+```
+
 To read the code first, install from a clone:
 
 ```bash
-git clone https://github.com/DiegoT4l/pi-pilot.git ~/.local/share/pi-pilot
+git clone https://github.com/t4l-corps/pi-pilot.git ~/.local/share/pi-pilot
 cd ~/.local/share/pi-pilot
 ./install.sh --dry-run   # preview
 ./install.sh
@@ -86,7 +92,7 @@ Releases are tagged `vX.Y.Z` on `main` by release-please; see `CHANGELOG.md`. Th
 pi-pilot version
 ```
 
-Updates apply automatically: the `SessionStart` hook runs `pi-pilot update --auto` at most once a day and fast-forwards the clone to the latest release tag, so the symlinked launcher and skill update in place. `PI_PILOT_AUTO_UPDATE=0` turns it off. It only does so when the clone is on `main`, has no uncommitted changes to tracked files, and has no local commits missing from the tag. Otherwise it prints one line per day in the Claude Code session with the reason and the fix. A failed `git fetch` is reported too, so an unreachable remote cannot leave an install stale unnoticed. Fix: `git -C <clone> remote set-url origin https://github.com/DiegoT4l/pi-pilot.git`.
+Updates apply automatically: the `SessionStart` hook runs `pi-pilot update --auto` at most once a day and fast-forwards the clone to the latest release tag, so the symlinked launcher and skill update in place. `PI_PILOT_AUTO_UPDATE=0` turns it off. It only does so when the clone is on `main`, has no uncommitted changes to tracked files, and has no local commits missing from the tag. Otherwise it prints one line per day in the Claude Code session with the reason and the fix. A failed `git fetch` is reported too, so an unreachable remote cannot leave an install stale unnoticed. Fix: `git -C <clone> remote set-url origin https://github.com/t4l-corps/pi-pilot.git`.
 
 By hand: `pi-pilot update` (apply now) or `pi-pilot update --check` (report only). `pi-pilot self-update` is an alias for `pi-pilot update`.
 
