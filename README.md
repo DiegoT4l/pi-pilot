@@ -15,10 +15,16 @@ Nothing is installed into your repositories. Workers only create local `agent/<w
 ## Quick start
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/t4l-corps/pi-pilot/main/get.sh | bash
+curl -fsSL https://github.com/t4l-corps/pi-pilot/raw/main/get.sh | bash
 ```
 
 This clones the latest release into `~/.local/share/pi-pilot` and runs `install.sh`. Run it again to update and repair the install. Options go after `bash -s --`, for example `--skip-auth`.
+
+Each release also ships the installer as an asset, so you can use the published script instead of the one on `main`:
+
+```bash
+curl -fsSL https://github.com/t4l-corps/pi-pilot/releases/latest/download/get.sh | bash
+```
 
 To read the code first, install from a clone:
 

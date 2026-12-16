@@ -1,8 +1,8 @@
 #!/bin/bash
 # One-line installer: clones the latest pi-pilot release and runs its install.sh.
 #
-#   curl -fsSL https://raw.githubusercontent.com/t4l-corps/pi-pilot/main/get.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/t4l-corps/pi-pilot/main/get.sh | bash -s -- --skip-auth
+#   curl -fsSL https://github.com/t4l-corps/pi-pilot/raw/main/get.sh | bash
+#   curl -fsSL https://github.com/t4l-corps/pi-pilot/raw/main/get.sh | bash -s -- --skip-auth
 #
 # Arguments go to install.sh. PI_PILOT_INSTALL_DIR sets the clone path.
 
