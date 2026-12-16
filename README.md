@@ -1,6 +1,6 @@
 # pi-pilot
 
-User-level tooling that lets **Claude Code orchestrate** and **[Pi](https://pi.dev) execute**: Claude analyzes a task, splits it, and delegates bounded subtasks to Pi teammates in isolated git worktrees, using models from any provider Pi is connected to (OpenCode Go by default). Then it reviews the diffs, commits, and integrates. There is exactly one delegation layer: Claude → Pi; workers never delegate further.
+User-level tooling that lets **Claude Code orchestrate** and **[Pi](https://pi.dev) execute**: Claude analyzes a task, splits it, and delegates bounded subtasks to Pi teammates in isolated git worktrees, using models from whatever accounts you have connected in Pi: subscriptions, API keys or local servers. Then it reviews the diffs, commits, and integrates. There is exactly one delegation layer: Claude → Pi; workers never delegate further.
 
 Nothing is installed into your repositories. Workers only create local `agent/<worker>` branches, and all their state lives in `~/.pi-pilot`.
 
@@ -54,21 +54,21 @@ pi-pilot spawn scout --role researcher --message "Where is auth handled?"
 | `~/.claude/settings.json` | Adds `~/.pi-pilot` to `permissions.additionalDirectories` |
 | `~/.claude/settings.json` | Adds a `SessionStart` hook: `pi-pilot hook session-start` (auto-update and delegation reminder) |
 | `~/.pi-pilot/install.env` | Clone path and install mode, used by `pi-pilot update` |
-| `~/.pi/agent/auth.json` | OpenCode Go key: on macOS read from the Keychain (`!security find-generic-password -ws 'opencode-go'`); on Linux/WSL stored by Pi |
+| `~/.pi/agent/auth.json` | Only if your macOS Keychain has an `opencode-go` item: an entry that reads that key. Otherwise untouched |
 | `~/.zshrc` / `~/.bash_profile` | Adds `~/.local/bin` to `PATH`, only if missing |
 
 By default the launcher and skill are **symlinks into this repo**, so `git pull` updates every machine without reinstalling.
 
 ## Install details
 
+pi-pilot uses the accounts already connected in Pi. Connect any of them with `pi auth login <provider>`; no particular provider is required. The installer lists the ones it finds.
+
+If you use OpenCode Go on macOS, you can keep its key in the Keychain instead of in Pi's `auth.json`. Store it, then run the installer:
+
 ```bash
-# Store your OpenCode Go API key in the Keychain (prompts for it; nothing lands in shell history)
+# Prompts for the key; nothing lands in shell history
 security add-generic-password -U -a "$USER" -s opencode-go -w
 ```
-
-OpenCode Go credentials are stored per platform:
-- **macOS**: `security add-generic-password -U -a "$USER" -s opencode-go -w` stores the key in the Keychain; the installer then points Pi's `auth.json` at that Keychain command (the command above).
-- **Linux/WSL**: there is no Keychain. Pi stores the key in `~/.pi/agent/auth.json`: set it with Pi's own login/config (`pi auth check --provider opencode-go` to verify), run the installer with `--skip-auth`, and rotate by replacing the key in `~/.pi/agent/auth.json`.
 
 The installer is idempotent. When it modifies or replaces something:
 - A previously installed launcher or skill is moved to `~/.pi-pilot/backups/<parent>-<name>.<timestamp>` (for example `skills-pi-pilot.<timestamp>`), outside `~/.claude/skills`, so Claude Code never sees two copies of the skill.
@@ -80,9 +80,9 @@ Options: `--copy` (copy instead of symlink), `--skip-auth`, `--skip-path`, `--sk
 
 Installer overrides: `PI_PILOT_BIN_DIR` (default `~/.local/bin`), `CLAUDE_CONFIG_DIR` (`~/.claude`), `PI_CODING_AGENT_DIR` (`~/.pi/agent`), `PI_PILOT_HOME` (`~/.pi-pilot`), `PI_PILOT_KEYCHAIN_SERVICE` (`opencode-go`).
 
-The launcher itself is portable: it runs on bash 3.2+, GNU or BSD userland, and uses `perl` for `setsid`. The installer's credential step is macOS-only, because it relies on the Keychain.
+The launcher itself is portable: it runs on bash 3.2+, GNU or BSD userland, and uses `perl` for `setsid`. The installer's Keychain step is macOS-only.
 
-`pi auth check` only confirms a credential is *configured*. The first worker run confirms the key is valid: a `401 Invalid API key` or `401 ... api_key_expired` in the summary means the key is wrong or expired — rotate it (macOS: Keychain item `opencode-go`; Linux/WSL: replace it in `~/.pi/agent/auth.json`).
+`pi auth check` only confirms a credential is *configured*. The first worker run confirms the key is valid: a `401 Invalid API key` or `401 ... api_key_expired` in the summary means the key is wrong or expired: run `pi auth login <provider>` again, or replace the Keychain item if you keep an OpenCode Go key there.
 
 ## Updates and versions
 
@@ -145,6 +145,15 @@ Per run, `~/.pi-pilot/logs/<repo>/` holds the JSONL event stream, a Markdown sum
 The model catalog comes from two sources: Pi itself (`pi --list-models`, plus `pi auth check` for each provider's credential state) and models.dev, which enriches every model with prices, context limits, and family. The joined catalog is cached in `~/.pi-pilot/state/` and rebuilt at most daily, on `--refresh`, or when the policy changed. `pi-pilot models --providers [--refresh]` shows each provider Pi can reach, whether it is ready, local, or exhausted, and its budget state; `pi-pilot models` lists the usable models with their tier; `pi-pilot models failover [<tier>]` prints the order providers are tried per tier and why.
 
 The policy lives in `~/.pi-pilot/models.conf`, created from the shipped `models.default.conf` in this repository (today's OpenCode Go tiers, Muse Spark blocked, `failover <tier> auto`) on the first change. Configure it through commands, never by hand-editing: `pi-pilot models set tier|block|unblock|local|budget|failover|extension|zdr …`, `pi-pilot models show`, and `pi-pilot models approve|revoke <provider/model>`.
+
+You do not need an account with the providers in the shipped policy. When no connected provider has a model rated for a tier, pi-pilot rates one model per connected provider by itself:
+- A model the shipped policy rates keeps that tier on any provider (for example `kimi-k2.7-code` through OpenRouter).
+- Otherwise the output price decides (USD per 1M tokens, from models.dev): up to 2.5 is mechanical, up to 10 is normal, above that is complex. The newest model wins.
+- Subscriptions come before API keys, then the cheaper model. The providers that are not first still need a budget rule to be used for failover.
+- A local model, or one without a known price, is used only when nothing else fits.
+- If a tier is still empty, the mechanical or normal tier covers it. A complex model is never picked for a lower tier.
+
+Blocked models, unapproved free models and ZDR repositories keep their rules, and any `tier` rule you set wins. `pi-pilot models show` lists the generated tiers. They follow the accounts in Pi: a login or logout is noticed on the next command. `pi-pilot models set auto-tiers off` turns this off.
 
 Shipped tiers (from `models.default.conf`):
 - Mechanical tasks: `glm-5.3-flash` or `deepseek-v4.1-flash`.

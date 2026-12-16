@@ -31,11 +31,21 @@ policy_file() {
   fi
 }
 
+# Policy file rules first, then the tiers generated from Pi's connected providers
+# (see _auto_tier_rules), so a rule the user wrote always wins.
 _policy_rules() {
-  local f
+  local f auto="$STATE_DIR/auto-tiers"
   f=$(policy_file)
-  [ -f "$f" ] || return 0
-  sed 's/#.*//' "$f" | awk 'NF'
+  if [ -f "$f" ]; then sed 's/#.*//' "$f" | awk 'NF'; fi
+  if [ "${_POLICY_FILE_ONLY:-0}" != 1 ] && [ -f "$auto" ]; then cat "$auto"; fi
+}
+
+auto_tiers_enabled() {
+  ! _POLICY_FILE_ONLY=1 _policy_rules | awk '$1=="auto-tiers" && $2=="off" {f=1} END {exit !f}'
+}
+
+_is_auto_tier() { # provider/model
+  [ -f "$STATE_DIR/auto-tiers" ] && awk -v m="$1" '$2==m {f=1} END {exit !f}' "$STATE_DIR/auto-tiers"
 }
 
 _policy_remove() {
@@ -307,8 +317,87 @@ _row_tier_free() {
   printf '%s\t%s\n' "$tier_out" "$is_free"
 }
 
+# Prints `tier <provider/model> <tier>` rules for the tiers where the policy rates no model of a
+# connected provider, so pi-pilot works with whatever accounts Pi has. One model per provider
+# and tier. Reads a catalog built from the policy file alone.
+#  - A model the shipped policy rates keeps that tier on any provider.
+#  - Otherwise the output price (USD per 1M tokens) sets it: <=2.5 mechanical, <=10 normal,
+#    above that complex; the newest model wins.
+#  - Subscriptions come before API keys, then the cheaper model.
+#  - Local models and models without a known price are used only when nothing else fits.
+# Blocked models, unapproved free models and models rated by the user never appear here.
+_auto_tier_rules() { # catalog md_json
+  local catalog="$1" md_json="$2" t up served missing="" rows shipped oauth auth_file md_arg rule pat val p m skip
+  for t in mechanical normal complex; do
+    served=no; up="$t"
+    awk -F'\t' -v t="$t" '$3=="ready" && $5==t {f=1} END {exit !f}' "$catalog" && served=yes
+    if [ "$served" = no ] && [ "$(policy_prefer_local "$t")" != off ]; then
+      while up=$(tier_up "$up"); do
+        awk -F'\t' -v t="$up" '$3=="ready" && $4=="yes" && $5==t {f=1} END {exit !f}' "$catalog" && served=yes
+      done
+    fi
+    [ "$served" = yes ] || missing="$missing $t"
+  done
+  [ -n "$missing" ] || return 0
+
+  rows=$(mktemp "${STATE_DIR}/catalog.auto.XXXXXX")
+  while IFS=$'\t' read -r p m val; do
+    skip=no
+    while read -r rule pat t; do
+      [ "$rule" = tier ] || continue
+      case "$p/$m" in $pat) skip=yes; break ;; esac
+    done < <(_policy_rules)
+    [ "$skip" = yes ] || printf '%s\t%s\t%s\n' "$p" "$m" "$val"
+  done < <(awk -F'\t' -v OFS='\t' '$3=="ready" && $5=="unrated" {print $1, $2, $4}' "$catalog") > "$rows"
+
+  shipped=$(awk '$1=="tier" {n=split($2,a,"/"); print a[n] "\t" $3}' "$(pw_repo_dir)/models.default.conf" 2>/dev/null)
+  auth_file="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/auth.json"
+  # Names only: credentials never leave the file.
+  oauth=$(jq -r 'to_entries[] | select((.value | type) == "object" and .value.type == "oauth") | .key' "$auth_file" 2>/dev/null)
+  if [ -f "$md_json" ]; then md_arg="$md_json"; else md_arg=/dev/null; fi
+  jq -n -r --slurpfile md "$md_arg" --rawfile rows "$rows" --arg shipped "$shipped" --arg oauth "$oauth" --arg missing "$missing" '
+    ($md[0] // {}) as $md
+    | ($missing | split(" ") | map(select(. != ""))) as $missing
+    | ($oauth | split("\n")) as $oauth
+    | ($shipped | split("\n") | map(select(. != "") | split("\t")) | to_entries
+        | map({key: .value[0], value: {tier: .value[1], ord: .key}}) | from_entries) as $shipped
+    # Providers models.dev does not know (subscription logins, mostly) sell models of these labs.
+    | ["anthropic", "openai", "google", "xai", "moonshotai", "zai", "deepseek", "alibaba", "minimax", "mistral"] as $labs
+    | def info($p; $m; $base):
+        $md[$p].models[$m] // first($labs[] as $l | $md[$l].models[$base] // empty) // {};
+      [ $rows | split("\n")[] | select(. != "") | split("\t") as [$p, $m, $local]
+        | ($m | split("/") | last) as $base
+        | info($p; $m; $base) as $i
+        | select(($i.status // "") != "deprecated" and $i.tool_call != false
+            and (($i.modalities.output // ["text"]) == ["text"]))
+        | { p: $p, m: $m, local: ($local == "yes"), sub: ($p | IN($oauth[])),
+            price: $i.cost.output, date: ($i.release_date // ""), ship: $shipped[$base] }
+        | .tier = (if .local then null elif .ship then .ship.tier elif .price == null then null
+                   elif .price <= 2.5 then "mechanical" elif .price <= 10 then "normal" else "complex" end) ] as $all
+    # Variants such as gpt-6-sol-healthcare give way to the plain model.
+    | [ $all[] as $x
+        | select($x.ship != null
+            or ([ $all[] | select(.p == $x.p) | .m as $o | select($x.m | startswith($o + "-"))
+                  | $x.m[($o | length) + 1:] | select(test("^[a-z]")) ] | length) == 0)
+        | $x ] as $all
+    | def pick:
+        (map(select(.ship)) | sort_by(.ship.ord) | first)
+        // ((map(.date) | max) as $newest | map(select(.date == $newest)) | sort_by(.m | length) | first);
+      [ $missing[] as $t
+        | [ $all[] | select(.tier == $t) ] | group_by(.p) | map(pick)
+        | sort_by([(.sub | not), (.price // 0)])[]
+        | "tier\t\(.p)/\(.m)\t\($t)" ] as $rules
+    | if ($rules | length) > 0 then $rules[]
+      elif ($missing | length) == 3 then
+        ([ $all[] | select(.tier == null) ] | group_by(.p) | map(first)
+          | sort_by([.local, (.sub | not)])[] | "tier\t\(.p)/\(.m)\tnormal")
+      else empty end' 2>/dev/null
+  rm -f "$rows"
+}
+
 _catalog_build() {
   local catalog="$1" md_json="$2"
+  local _POLICY_FILE_ONLY=1
   local raw raw_with_auth tmp
   raw=$(mktemp "${STATE_DIR}/catalog.raw.XXXXXX")
   raw_with_auth=$(mktemp "${STATE_DIR}/catalog.auth.XXXXXX")
@@ -354,8 +443,32 @@ _catalog_build() {
       "$ctx" "$max_out" "$family" "$canonical" "$free" "$status" >> "$tmp"
   done < "${raw}.us"
 
-  mv "$tmp" "$catalog"
-  rm -f "$raw" "$raw_with_auth" "${raw}.us"
+  # 6. tiers from the connected providers where the policy has none
+  : > "$raw"
+  if auto_tiers_enabled; then _auto_tier_rules "$tmp" "$md_json" > "$raw"; fi
+  awk -F'\t' -v OFS='\t' -v f="$raw" '
+    BEGIN { while ((getline line < f) > 0) { split(line, a, "\t"); tier[a[2]] = a[3] } }
+    ($1 "/" $2) in tier { $5 = tier[$1 "/" $2] }
+    { print }' "$tmp" > "$raw_with_auth"
+  mv "$raw" "$STATE_DIR/auto-tiers"
+  _auth_providers > "$STATE_DIR/auth-providers"
+  mv "$raw_with_auth" "$catalog"
+  rm -f "$tmp" "${raw}.us"
+}
+
+_auth_providers() { # names only, never credentials
+  jq -r 'to_entries[] | "\(.key) \(.value.type? // "")"' "${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/auth.json" 2>/dev/null | sort
+}
+
+# rc 0 when a provider was added to or removed from Pi since the last build. Pi also rewrites
+# auth.json to refresh tokens, so a newer file alone is not a change.
+_auth_providers_changed() {
+  local auth="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/auth.json" seen="$STATE_DIR/auth-providers"
+  [ -f "$auth" ] || [ -s "$seen" ] || return 1
+  [ ! -f "$auth" ] || ! [ "$seen" -nt "$auth" ] || return 1
+  [ "$(_auth_providers)" = "$(cat "$seen" 2>/dev/null)" ] || return 0
+  touch "$seen"
+  return 1
 }
 
 catalog_ensure() {
@@ -376,6 +489,8 @@ catalog_ensure() {
     rebuild=1
   # Not "policy -nt catalog": bash 3.2 compares whole seconds, so an equal date can hide a change.
   elif ! [ "$catalog" -nt "$(policy_file)" ]; then
+    rebuild=1
+  elif _auth_providers_changed; then
     rebuild=1
   fi
   [ "$rebuild" -eq 0 ] || _catalog_build "$catalog" "$md_json"
@@ -717,7 +832,9 @@ _failover_candidate() {
     fi
   done < <(catalog_rows | tr '\t' '\037')
   if [ -n "$best_model" ]; then
-    printf '%s\trated %s' "$best_model" "$tier"
+    local how=rated
+    ! _is_auto_tier "$p/$best_model" || how=auto-rated
+    printf '%s\t%s %s' "$best_model" "$how" "$tier"
     return 0
   fi
   # A preferred local model rated in a higher tier also serves this one.
@@ -892,7 +1009,7 @@ _failover_excluded() {
 default_model() {
   local tier="$1" zdr="${2:-}" first primary primary_p reason
   first=$(failover_order "$tier" ${zdr:+"$zdr"} | head -n 1)
-  [ -n "$first" ] || return 1
+  [ -n "$first" ] || { _auto_neighbour "$tier" "$zdr"; return; }
   primary=$(_failover_primary "$tier" "$zdr")
   primary_p=${primary%%$'\t'*}
   local fp
@@ -910,6 +1027,19 @@ default_model() {
   else
     printf '%s/%s\t%s\n' "$p" "$m" "$r"
   fi
+}
+
+# A connected provider may have no model in <tier>. Then an auto-rated model of the next tier
+# serves it. Never complex: those models cost too much to be picked without a decision.
+_auto_neighbour() { # tier zdr
+  local other first p m
+  case "$1" in normal) other=mechanical ;; *) other=normal ;; esac
+  auto_tiers_enabled || return 1
+  first=$(failover_order "$other" ${2:+"$2"} | head -n 1)
+  [ -n "$first" ] || return 1
+  p=$(printf '%s' "$first" | cut -f1); m=$(printf '%s' "$first" | cut -f2)
+  _is_auto_tier "$p/$m" || return 1
+  printf '%s/%s\tauto-rated %s, serves %s\n' "$p" "$m" "$other" "$1"
 }
 
 # Next tier up (mechanical -> normal -> complex). rc 1 for complex or unknown tiers.
@@ -960,6 +1090,7 @@ Usage:
   $PROG models failover [<tier>]
   $PROG models set (tier|block|unblock|local|budget|failover|extension|worker-extension|zdr|zdr-repo) ...
   $PROG models set prefer-local [<tier>|all] always|margin <N>|off
+  $PROG models set auto-tiers on|off
   $PROG models set elo (k-new|k|provisional-games|min-games|cost-margin) <N>
   $PROG models show
   $PROG models --role <role>
@@ -1139,6 +1270,13 @@ _set_prefer_local() { # [<tier>|all] always|off|margin <N>
   echo "set: prefer-local $scope $val"
 }
 
+_set_auto_tiers() {
+  case "$#:${1:-}" in 1:on|1:off) ;; *) usage_die "models set auto-tiers on|off" ;; esac
+  _policy_remove auto-tiers on; _policy_remove auto-tiers off
+  [ "$1" = on ] || printf 'auto-tiers\toff\n' >> "$(policy_file)"
+  echo "set: auto-tiers $1"
+}
+
 _set_elo() {
   [ $# -eq 2 ] || usage_die "models set elo <key> <N>"
   case "$1" in
@@ -1233,6 +1371,7 @@ _models_set() {
     zdr) _set_zdr "$@" ;;
     zdr-repo) _set_zdr_repo "$@" ;;
     prefer-local) _set_prefer_local "$@" ;;
+    auto-tiers) _set_auto_tiers "$@" ;;
     elo) _set_elo "$@" ;;
     *) usage_die "models set: unknown subcommand '$sub'" ;;
   esac
@@ -1244,6 +1383,11 @@ _models_show() {
   if [ "$f" = "$PI_PILOT_HOME/models.conf" ]; then source=user; else source=default; fi
   echo "policy: $f ($source)"
   cat "$f"
+  catalog_ensure
+  if [ -s "$STATE_DIR/auto-tiers" ]; then
+    echo "# generated from the providers connected in Pi (off: $PROG models set auto-tiers off)"
+    cat "$STATE_DIR/auto-tiers"
+  fi
   echo "hard rules: */muse-spark-* blocked; free models need approval; ZDR repos: ZDR-allowlisted or local models only"
 }
 
