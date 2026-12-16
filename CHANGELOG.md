@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.10.0](https://github.com/DiegoT4l/pi-pilot/compare/v0.9.0...v0.10.0) (2026-12-16)
+
+
+### Features
+
+* **install:** add a one-line installer, `get.sh` ([#2](https://github.com/DiegoT4l/pi-pilot/pull/2))
+
+### Documentation
+
+* add a security policy and make `dev` the development branch ([#1](https://github.com/DiegoT4l/pi-pilot/pull/1))
+
 ## 0.9.0 (2026-12-16)
 
 First public release.
