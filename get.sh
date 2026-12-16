@@ -1,8 +1,8 @@
 #!/bin/bash
 # One-line installer: clones the latest pi-pilot release and runs its install.sh.
 #
-#   curl -fsSL https://raw.githubusercontent.com/DiegoT4l/pi-pilot/main/get.sh | bash
-#   curl -fsSL https://raw.githubusercontent.com/DiegoT4l/pi-pilot/main/get.sh | bash -s -- --skip-auth
+#   curl -fsSL https://raw.githubusercontent.com/t4l-corps/pi-pilot/main/get.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/t4l-corps/pi-pilot/main/get.sh | bash -s -- --skip-auth
 #
 # Arguments go to install.sh. PI_PILOT_INSTALL_DIR sets the clone path.
 
@@ -17,7 +17,7 @@ die() { printf 'pi-pilot: error: %s\n' "$*" >&2; exit 65; }
 # Everything runs from main, called on the last line: a partial download runs nothing.
 main() {
   local url dir tag cmd arg dry=0 uninstall=0
-  url="${PI_PILOT_REPO_URL:-https://github.com/DiegoT4l/pi-pilot.git}"
+  url="${PI_PILOT_REPO_URL:-https://github.com/t4l-corps/pi-pilot.git}"
   dir="${PI_PILOT_INSTALL_DIR:-$HOME/.local/share/pi-pilot}"
   case "$dir" in /*) ;; *) die "PI_PILOT_INSTALL_DIR must be an absolute path: $dir" ;; esac
   for arg in "$@"; do
