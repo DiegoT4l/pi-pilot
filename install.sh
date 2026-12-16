@@ -313,28 +313,19 @@ fi
 
 # ---------------------------------------------------------------- Pi auth
 
-say "Configuring Pi credentials for $PROVIDER"
+# The Keychain step is only for people who keep an OpenCode Go key there. Everyone else uses the
+# accounts already connected in Pi.
+say "Checking Pi credentials"
 if [ "$SKIP_AUTH" -eq 1 ]; then
   ok "skipped (--skip-auth)"
-elif ! have security; then
-  warn "macOS Keychain ('security') not available; configure $PROVIDER credentials for Pi manually — on Linux/WSL Pi reads the key from $PI_AGENT_DIR/auth.json (see README)"
-else
+elif have security && security find-generic-password -s "$KEYCHAIN_SERVICE" >/dev/null 2>&1; then
   key_cmd="!security find-generic-password -ws '$KEYCHAIN_SERVICE'"
   auth="$PI_AGENT_DIR/auth.json"
-  keychain_ok=0
-  security find-generic-password -s "$KEYCHAIN_SERVICE" >/dev/null 2>&1 && keychain_ok=1
   current=""
   [ -f "$auth" ] && current=$(jq -r --arg p "$PROVIDER" '.[$p].key // empty' "$auth" 2>/dev/null)
 
-  if [ "$keychain_ok" -eq 0 ]; then
-    warn "Keychain item '$KEYCHAIN_SERVICE' not found. Store your OpenCode Go API key with:"
-    printf "      security add-generic-password -U -a \"\$USER\" -s %s -w\n" "$KEYCHAIN_SERVICE" >&2
-  fi
-
   if [ "$current" = "$key_cmd" ]; then
     ok "auth.json already reads the key from Keychain"
-  elif [ -n "$current" ] && [ "$keychain_ok" -eq 0 ]; then
-    warn "auth.json has an existing $PROVIDER key and the Keychain item is missing; left unchanged to avoid breaking Pi"
   elif [ -s "$auth" ] && ! jq -e --arg p "$PROVIDER" \
       'type == "object" and ((.[$p] // {}) | type == "object")' "$auth" >/dev/null 2>&1; then
     warn "$(tilde "$auth") is not valid JSON or has an unexpected shape; skipped"
@@ -361,14 +352,17 @@ else
       fi
     fi
   fi
+fi
 
-  if have pi && [ "$DRY_RUN" -eq 0 ]; then
-    status=$(pi auth check --provider "$PROVIDER" 2>/dev/null)
-    case "$status" in
-      ready) ok "pi auth check --provider $PROVIDER: ready (configured; validity is confirmed on the first run)" ;;
-      not_ready|invalid) warn "pi auth check --provider $PROVIDER: $status" ;;
-      *) warn "pi auth check --provider $PROVIDER: unexpected result" ;;
-    esac
+if [ "$SKIP_AUTH" -eq 0 ] && [ "$DRY_RUN" -eq 0 ] && have pi; then
+  connected=""
+  for p in $(pi --list-models 2>/dev/null | awk 'NR>1 && NF>=6 {print $1}' | sort -u); do
+    [ "$(pi auth check --provider "$p" 2>/dev/null)" = ready ] && connected="$connected $p"
+  done
+  if [ -n "$connected" ]; then
+    ok "providers connected in Pi:$connected"
+  else
+    warn "no provider is connected in Pi; connect any account with: pi auth login <provider>"
   fi
 fi
 

@@ -50,7 +50,7 @@ Usage:
   $PROG models suggest <role> [--repo <name>]
   $PROG models --providers [--refresh]
   $PROG models failover [<tier>]
-  $PROG models set (tier|block|unblock|local|budget|failover|extension|worker-extension|zdr|zdr-repo) ...
+  $PROG models set (tier|block|unblock|local|budget|failover|extension|worker-extension|auto-tiers|zdr|zdr-repo) ...
   $PROG models show
   $PROG models approve <provider/model> [--accept-risks]
   $PROG models revoke <provider/model>
@@ -540,6 +540,13 @@ _pick_model() { # role tier zdr
   printf '%s\n' "$pick"
 }
 
+_die_no_model() { # tier
+  local ready
+  ready=$(catalog_rows | awk -F'\t' '$3=="ready" {print $1}' | sort -u | tr '\n' ' ')
+  [ -n "$ready" ] || die "no provider is connected in Pi; connect any account with 'pi auth login <provider>' and repeat the command"
+  die "no ready model for tier $1 (connected: ${ready% }); pick one from '$PROG models' with --model, or rate it with '$PROG models set tier <provider/model> $1'"
+}
+
 # Leaving a local model can cost money and sends the task to another provider, so spawn never
 # does it alone. Exit 75 means: somebody has to decide.
 _stop_local_down() { # model next_model task_copy
@@ -625,7 +632,11 @@ cmd_spawn() {
   LOCAL_DOWN=""
   load_ratings_lib
   if [ -z "$model" ]; then
-    pick=$(_pick_model "$role" "$ROLE_TIER" "$z") || die "no ready model for tier $ROLE_TIER (pi-pilot models --providers shows why)"
+    pick=$(_pick_model "$role" "$ROLE_TIER" "$z") || {
+      # An account connected through an environment variable leaves no trace to watch: look again.
+      catalog_ensure --refresh
+      pick=$(_pick_model "$role" "$ROLE_TIER" "$z") || _die_no_model "$ROLE_TIER"
+    }
     model=${pick%%	*}
   fi
   while local_provider_down "${model%%/*}"; do
