@@ -1,0 +1,59 @@
+#!/bin/bash
+# Fake pi for pi-pilot tests. Mode is read from <dir of this script>/mode (tmux does not pass env).
+FAKE_DIR="$(dirname "$0")"
+if [ "$1" = auth ] && [ "${2:-}" = print-api-key ]; then echo "SECRETKEY-TEST-123"; exit 0; fi
+if [ "$1" = auth ]; then
+  prov=""; json=0; prev=""
+  for a in "$@"; do [ "$prev" = --provider ] && prov="$a"; [ "$a" = --json ] && json=1; prev="$a"; done
+  st=$(cat "$FAKE_DIR/auth-$prov" 2>/dev/null || echo ready)
+  reason=$(cat "$FAKE_DIR/auth-reason-$prov" 2>/dev/null || true)
+  if [ "$json" -eq 1 ]; then
+    if [ -n "$reason" ]; then printf '{"status":"%s","provider":"%s","reason":"%s"}\n' "$st" "$prov" "$reason"
+    else printf '{"status":"%s","provider":"%s"}\n' "$st" "$prov"; fi
+  else echo "$st"; fi
+  [ "$st" = ready ]; exit $?
+fi
+if [ "$1" = --list-models ]; then
+  printf 'provider        model                        context  max-out  thinking  images\n'
+  cat "$FAKE_DIR/models.txt" 2>/dev/null || printf 'opencode-go     glm-5.3-flash                1M       128K     yes       no\n'
+  exit 0
+fi
+echo "$*" > "$FAKE_DIR/last-pi-args"
+printf '%s\n' "${TMPDIR:-}" > "$FAKE_DIR/last-tmpdir"
+printf '%s\n' "${PI_PILOT_HOME:-}" "${PI_PILOT_LIVE_HOME:-}" "${PI_PILOT_WORKER_REPO:-}" > "$FAKE_DIR/last-worker-env"
+env | grep '^PI_PILOT_WATCHDOG_' | sort > "$FAKE_DIR/last-watchdog-env"
+printf '%s\n' "$*" >> "$FAKE_DIR/pi-calls"
+model=""; prev=""
+for a in "$@"; do [ "$prev" = --model ] && model="$a"; prev="$a"; done
+mkey=$(printf '%s' "$model" | tr '/' '_')
+mode=$(cat "$FAKE_DIR/mode-$mkey" 2>/dev/null || cat "$FAKE_DIR/mode" 2>/dev/null || echo success)
+echo "fake pi args: $*" >&2
+ev() { printf '%s\n' "$1"; }
+start() { ev '{"type":"session","id":"x"}'; ev '{"type":"agent_start"}'; }
+asst() { ev "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"$1\",\"content\":[{\"type\":\"text\",\"text\":\"## Summary\\nfake $mode\"}],\"usage\":{\"input\":10,\"output\":5,\"cost\":{\"total\":0.0001}}}}"; }
+case "$mode" in
+  success) start; ev '{"type":"tool_execution_start","toolName":"bash","args":{"command":"echo `hi` && ls\nls -la"}}'; echo hi > hello.txt; asst stop; ev '{"type":"agent_settled"}' ;;
+  success_nochanges) start; asst stop; ev '{"type":"agent_settled"}' ;;
+  wipe) start; rm -rf "$PI_PILOT_HOME/state" "$PI_PILOT_HOME/models.conf"; asst stop; ev '{"type":"agent_settled"}' ;;
+  research_modify) start; ev '{"type":"tool_execution_start","toolName":"bash","args":{"command":"echo changed > research-changed.txt"}}'; echo changed > research-changed.txt; asst stop; ev '{"type":"agent_settled"}' ;;
+  authexpired) start; ev '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"api_key_expired","content":[]}}'; ev '{"type":"agent_settled"}' ;;
+  authinvalid) start; ev '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"401 Invalid API key","content":[]}}'; ev '{"type":"agent_settled"}' ;;
+  quota402) start; ev '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"402 Payment Required: monthly usage limit exceeded","content":[]}}'; ev '{"type":"agent_settled"}' ;;
+  subended403) start; ev '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"403: permission_error: Your OpenCode Go subscription has ended.","content":[]}}'; ev '{"type":"agent_settled"}' ;;
+  denied403) start; ev '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"403 Forbidden: model access denied","content":[]}}'; ev '{"type":"agent_settled"}' ;;
+  ratelimit429) start; ev '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"429 Too Many Requests","content":[]}}'; ev '{"type":"agent_settled"}' ;;
+  error0) start; ev '{"type":"message_end","message":{"role":"assistant","stopReason":"error","errorMessage":"401 bad key","content":[]}}'; ev '{"type":"agent_settled"}' ;;
+  exit7) start; exit 7 ;;
+  garbage) start; echo "not json at all"; echo 42; asst stop; ev '{"type":"agent_settled"}' ;;
+  garbage_mid) start; for i in 1 2 3; do echo "garbage line $i"; ev '{"type":"tool_execution_start","toolName":"read","args":{"path":"f"}}'; sleep 0.3; done; asst stop; ev '{"type":"agent_settled"}' ;;
+  nullcmd) start; ev '{"type":"tool_execution_start","toolName":"bash","args":{}}'; ev '{"type":"tool_execution_start"}'; asst stop; ev '{"type":"agent_settled"}' ;;
+  length) start; asst length; ev '{"type":"agent_settled"}' ;;
+  tooluse) start; asst toolUse; ev '{"type":"agent_settled"}' ;;
+  nosettle) start; asst stop ;;
+  questions) start; ev '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"## Summary\\nneed input\\n## Questions / failures\\n1. Which file should change?"}],"usage":{"input":10,"output":5,"cost":{"total":0.0001}}}}'; ev '{"type":"agent_settled"}' ;;
+  sleep) start; sleep 300 & echo $! > "$FAKE_DIR/child.pid"; wait ;;
+  judge) start; txt=$(jq -Rs . < "$FAKE_DIR/judge-text"); ev "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"stopReason\":\"stop\",\"content\":[{\"type\":\"text\",\"text\":$txt}],\"usage\":{\"input\":10,\"output\":5,\"cost\":{\"total\":0.0001}}}}"; ev '{"type":"agent_settled"}' ;;
+  slow) echo "start $model" >> "$FAKE_DIR/trace"; start; sleep 1; asst stop; ev '{"type":"agent_settled"}'; echo "end $model" >> "$FAKE_DIR/trace" ;;
+  hang) start; sleep 30; asst stop; ev '{"type":"agent_settled"}' ;;
+esac
+exit 0

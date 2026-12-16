@@ -1,0 +1,4 @@
+#!/bin/sh
+# Run by `pi-pilot update` after a fast-forward.
+repo="${PI_PILOT_REPO_DIR:-$(cd "$(dirname "$0")/.." && pwd -P)}"
+exec "$repo/install.sh" --post-update

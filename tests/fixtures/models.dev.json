@@ -1,0 +1,12 @@
+{
+  "opencode-go": {"id": "opencode-go", "name": "OpenCode Go", "models": {
+    "glm-5.3-flash": {"id": "glm-5.3-flash", "family": "glm-flash", "canonical_model_id": "zhipuai/glm-5.3-flash", "cost": {"input": 0.1, "output": 0.4, "cache_read": 0.02}, "limit": {"context": 1000000, "output": 128000}},
+    "kimi-k2.7-code": {"id": "kimi-k2.7-code", "family": "kimi", "canonical_model_id": "moonshot/kimi-k2.7-code", "cost": {"input": 0.6, "output": 2.5}, "limit": {"context": 256000, "output": 64000}},
+    "kimi-k3": {"id": "kimi-k3", "family": "kimi", "canonical_model_id": "moonshot/kimi-k3", "cost": {"input": 1, "output": 4}, "limit": {"context": 1000000, "output": 1000000}}}},
+  "github-copilot": {"id": "github-copilot", "name": "GitHub Copilot", "models": {
+    "kimi-k3": {"id": "kimi-k3", "family": "kimi", "canonical_model_id": "moonshot/kimi-k3", "cost": {"input": 0, "output": 0}, "limit": {"context": 1000000, "output": 1000000}},
+    "gpt-5.3-codex": {"id": "gpt-5.3-codex", "family": "gpt-codex", "cost": {"input": 1.25, "output": 10}}}},
+  "opencode": {"id": "opencode", "name": "OpenCode Zen", "models": {
+    "beam-free": {"id": "beam-free", "family": "beam", "cost": {"input": 0, "output": 0}},
+    "claude-opus-5-5": {"id": "claude-opus-5-5", "family": "claude-opus", "cost": {"input": 15, "output": 75}}}}
+}

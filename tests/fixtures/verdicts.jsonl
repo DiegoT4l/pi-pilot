@@ -1,0 +1,8 @@
+{"ts":"2026-11-20T10:00:00Z","id":"app/g1#1","repo":"app","kind":"compare","role":"implementer","group":"g1","ranking":[["x/a"],["x/b"]],"costs":{},"judge_agreed":null,"tags":[],"note":""}
+{"ts":"2026-11-20T10:01:00Z","id":"app/g2#1","repo":"app","kind":"compare","role":"implementer","group":"g2","ranking":[["x/b"],["x/a","x/c"]],"costs":{},"judge_agreed":null,"tags":[],"note":""}
+{"ts":"2026-11-20T10:02:00Z","id":"app/g3#1","repo":"app","kind":"compare","role":"implementer","group":"g3","ranking":[["x/c"],["x/a"],["x/b"],["x/d"]],"costs":{},"judge_agreed":null,"tags":[],"note":""}
+{"ts":"2026-11-20T10:03:00Z","id":"app/g4#1","repo":"app","kind":"compare","role":"implementer","group":"g4","ranking":[["x/d"],["x/c"]],"costs":{},"judge_agreed":null,"tags":[],"note":""}
+{"ts":"2026-11-20T10:04:00Z","id":"app/g4#2","repo":"app","kind":"compare","role":"implementer","group":"g4","ranking":[["x/c"],["x/d"]],"costs":{},"judge_agreed":null,"tags":[],"note":"","supersedes":"app/g4#1"}
+{"ts":"2026-11-20T10:05:00Z","id":"app/t1#1","repo":"app","kind":"single","role":"implementer","teammate":"t1","model":"x/a","outcome":"partial","cost":0.2,"tags":[],"note":""}
+{"ts":"2026-11-20T10:06:00Z","id":"app/t2#1","repo":"app","kind":"single","role":"implementer","teammate":"t2","model":"x/a","outcome":"accepted","cost":0.1,"tags":[],"note":""}
+{"ts":"2026-11-20T10:07:00Z","id":"app/g5#1","repo":"app","kind":"compare","role":"researcher","group":"g5","ranking":[["x/a"],["x/b"]],"costs":{},"judge_agreed":null,"tags":[],"note":""}

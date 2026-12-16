@@ -1,0 +1,2134 @@
+#!/bin/bash
+# pi-pilot — launch Pi (pi.dev) workers in isolated git worktrees.
+#
+# Claude Code is the orchestrator; Pi workers execute bounded tasks.
+# State lives outside repositories under $PI_PILOT_HOME (default ~/.pi-pilot):
+#   worktrees/<repo>/<worker>   git worktree on branch agent/<worker>
+#   tasks/<repo>/               copies of task files
+#   logs/<repo>/                JSONL event streams, summaries, run state
+#
+# Run state per worker (logs/<repo>/<worker>.*):
+#   .latest  timestamp of the current run (points to <worker>-<ts>.meta/.jsonl/...)
+#   .pid     line 1: runner PID, line 2: Pi PID (Pi runs in its own session/process group)
+#   .exit    final exit code; present means the run finished
+#
+# Compatible with macOS /bin/bash 3.2. Requires git, jq, perl, pi; tmux for --tmux.
+
+set -u -o pipefail
+
+PI_PILOT_HOME="${PI_PILOT_HOME:-$HOME/.pi-pilot}"
+export PI_PILOT_HOME
+PI_PILOT_CONTRACT="${PI_PILOT_CONTRACT:-$HOME/.claude/skills/pi-pilot/worker-contract.md}"
+PI_PILOT_TOOLS="${PI_PILOT_TOOLS:-read,bash,edit,write,grep,find,ls}"
+# ZDR repositories: those listed here or with `pi-pilot models set zdr-repo` accept only
+# zero-data-retention or local models. Case-insensitive substrings matched against the repo
+# directory name and its remote URLs. Empty by default.
+PI_PILOT_ZDR_REPOS="${PI_PILOT_ZDR_REPOS:-}"
+# Source: https://opencode.ai/docs/go/ privacy table, checked 2026-11-24 (0-day retention only). DeepSeek's ZDR agreement renews monthly; current one valid through 2026-11-30.
+# Entries may be '<model-id>@YYYY-MM-DD'; the date is checked only for ZDR repositories.
+PI_PILOT_ZDR_MODELS="${PI_PILOT_ZDR_MODELS:-glm-5.3-flash glm-5.3 kimi-k3.1-pro kimi-k3 kimi-k2.7-code longcat-2.5 mimo-v2.6-pro mimo-v2.6-flash qwen4-max qwen3.8-max qwen3.8-flash qwen3.7-plus minimax-m3.1-flash minimax-m3 hy4 hy4-preview hy3 step-5-preview hy4-flash-free deepseek-v4.1-flash@2026-11-30 deepseek-v4-pro@2026-11-30}"
+STARTUP_GRACE_SECONDS=30
+DEFAULT_LIMITS=5,10,13
+PROG="pi-pilot"
+
+usage() {
+  cat <<EOF
+Usage:
+  $PROG spawn <name> [--role <r>] [--model <m>] (--task <file> | --message <text>) [--prompt-file <f>] [--base <ref>] [--thinking <level>] [--extension <source> ...] [--limits <warn,cut,kill>|off] [--tmux]
+  $PROG compare <group> --role <r> (--task <file> | --message <text>) --models <m1>,<m2>[,<m3>,<m4>] [--judge <m>] [--base <ref>] [--tmux]
+  $PROG verdict <group> --ranking <letters best first, ties as A=B> [--tag <t>]... [--note <text>] [--replace] [--repo <name>]
+  $PROG verdict <teammate> --outcome accepted|partial|rejected [--tag <t>]... [--note <text>] [--replace] [--repo <name>]
+  $PROG send <name> (--message <text> | --file <f>) [--repo <name>] [--limits <warn,cut,kill>|off] [--tmux]
+  $PROG show <name> [--turn N | --all] [--repo <name>]
+  $PROG status [--repo <name>]
+  $PROG wait <name> [--repo <name>]
+  $PROG clean <name> [--repo <name>] [--force]
+  $PROG prune [--repo <name>] [--older-than <days>] [--dry-run]
+  $PROG usage [--repo <name>] [--since <YYYY-MM-DD>] [--provider <p>]
+  $PROG models [list] [--tier <t>]
+  $PROG models --role <r>
+  $PROG models suggest <role> [--repo <name>]
+  $PROG models --providers [--refresh]
+  $PROG models failover [<tier>]
+  $PROG models set (tier|block|unblock|local|budget|failover|extension|worker-extension|zdr|zdr-repo) ...
+  $PROG models show
+  $PROG models approve <provider/model> [--accept-risks]
+  $PROG models revoke <provider/model>
+  $PROG version
+  $PROG update [--check]            (alias: self-update)
+  $PROG pin [<version>]             stay on a release (default: the installed one); no auto-update
+  $PROG unpin                       go back to main and update to the latest release
+  $PROG hook session-start          (Claude Code SessionStart hook; installed by install.sh)
+
+Run spawn/wait/clean from inside the target git repository (or pass --repo).
+Workers get branch agent/<name> in $PI_PILOT_HOME/worktrees/<repo>/<name>.
+Turn limits (--limits, default \$PI_PILOT_LIMITS or $DEFAULT_LIMITS): minutes, or values with an
+s/m suffix. At <warn> the worker is told to stop and report with questions; at <cut> its tools
+are disabled so it can only answer; at <kill> the turn is killed (exit 3). A send reuses the
+spawn's limits.
+Exit codes: spawn/wait/send propagate Pi's exit code; 3 = Pi exited 0 but the run failed
+(provider error, abort, truncated, unsettled or killed run); 130/143 = interrupted;
+64 = usage; 65 = precondition failed.
+EOF
+}
+
+die() { echo "$PROG: error: $*" >&2; exit 65; }
+usage_die() { echo "$PROG: $*" >&2; usage >&2; exit 64; }
+info() { echo "$PROG: $*" >&2; }
+
+# Guard for "--opt value" parsing: call as need_val "$@" before shift 2.
+need_val() { [ $# -ge 2 ] && [ -n "$2" ] || usage_die "missing value for $1"; }
+
+# Turn limits: "off" or "<warn>,<cut>,<kill>"; each a number of minutes or N[sm]. Sets
+# LIMIT_WARN_S LIMIT_CUT_S LIMIT_KILL_S (empty for off); returns 1 when invalid.
+parse_limits() { # spec
+  LIMIT_WARN_S=""; LIMIT_CUT_S=""; LIMIT_KILL_S=""
+  [ "$1" = off ] && return 0
+  local IFS=, part n secs=()
+  local -a parts
+  read -r -a parts <<<"$1"
+  [ "${#parts[@]}" -eq 3 ] || return 1
+  for part in "${parts[@]}"; do
+    case "$part" in
+      *s) n=${part%s}; case "$n" in ''|*[!0-9]*) return 1 ;; esac; secs+=("$((10#$n))") ;;
+      *m) n=${part%m}; case "$n" in ''|*[!0-9]*) return 1 ;; esac; secs+=("$((10#$n * 60))") ;;
+      ''|*[!0-9]*) return 1 ;;
+      *) secs+=("$((10#$part * 60))") ;;
+    esac
+  done
+  [ "${secs[0]}" -gt 0 ] && [ "${secs[0]}" -lt "${secs[1]}" ] && [ "${secs[1]}" -lt "${secs[2]}" ] || return 1
+  LIMIT_WARN_S=${secs[0]}; LIMIT_CUT_S=${secs[1]}; LIMIT_KILL_S=${secs[2]}
+}
+
+limits_or_die() { # spec
+  parse_limits "$1" || usage_die "invalid --limits '$1': use off or <warn>,<cut>,<kill> (minutes, or N[sm]), increasing, e.g. 5,10,13"
+}
+
+require_cmd() { command -v "$1" >/dev/null 2>&1 || die "'$1' not found in PATH"; }
+
+lower() { printf '%s' "$1" | tr 'A-Z' 'a-z'; }
+
+task_kind() { # task_file; echoes "research" or "change"
+  local first
+  first=$(awk 'NF { sub(/^[[:space:]]+/, ""); print; exit }' "$1" 2>/dev/null || true)
+  case "$first" in
+    '# 'Research:*) echo research ;;
+    *) echo change ;;
+  esac
+}
+
+# ---------------------------------------------------------------- roles
+
+role_file() { # role; echoes the role file (user dir first, then the clone's roles/)
+  local r="$1" repo f
+  case "$r" in ''|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  f="$PI_PILOT_HOME/roles/$r.md"
+  if [ -f "$f" ]; then echo "$f"; return 0; fi
+  if repo=$(asset_dir) && [ -f "$repo/roles/$r.md" ]; then echo "$repo/roles/$r.md"; return 0; fi
+  return 1
+}
+
+role_field() { # file key; value of a frontmatter key (inline "# comments" stripped)
+  awk -v k="$2" '
+    NR == 1 { if ($0 != "---") exit; next }
+    $0 == "---" { exit }
+    { i = index($0, ":"); if (i && substr($0, 1, i - 1) == k) {
+        v = substr($0, i + 1); sub(/^[ \t]+/, "", v); sub(/[ \t]+#.*$/, "", v); sub(/[ \t]+$/, "", v)
+        print v; exit } }' "$1"
+}
+
+role_body() { # file; everything after the closing frontmatter line
+  awk 'NR == 1 && $0 == "---" { fm = 1; next } fm && $0 == "---" { fm = 0; body = 1; next } body' "$1"
+}
+
+# Sets ROLE_FILE ROLE_ACCESS ROLE_TOOLS ROLE_TIER ROLE_PROMPT_MODE ROLE_THINKING; dies (65) if invalid.
+load_role() { # role
+  local f t
+  f=$(role_file "$1") || die "unknown role '$1' (looked in $PI_PILOT_HOME/roles and <clone>/roles)"
+  ROLE_FILE="$f"
+  [ "$(sed -n 1p "$f")" = "---" ] || die "role file $f: missing frontmatter"
+  [ "$(role_field "$f" name)" = "$1" ] || die "role file $f: 'name' must be '$1'"
+  ROLE_ACCESS=$(role_field "$f" access)
+  ROLE_TOOLS=$(role_field "$f" tools)
+  ROLE_TIER=$(role_field "$f" tier)
+  ROLE_PROMPT_MODE=$(role_field "$f" prompt_mode)
+  ROLE_THINKING=$(role_field "$f" thinking)
+  [ -n "$ROLE_PROMPT_MODE" ] || ROLE_PROMPT_MODE=append
+  case "$ROLE_ACCESS" in write|read) ;; *) die "role file $f: access must be 'write' or 'read'" ;; esac
+  case "$ROLE_TIER" in mechanical|normal|complex) ;; *) die "role file $f: tier must be mechanical, normal, or complex" ;; esac
+  case "$ROLE_PROMPT_MODE" in append|replace) ;; *) die "role file $f: prompt_mode must be 'append' or 'replace'" ;; esac
+  [ -n "$ROLE_TOOLS" ] || die "role file $f: 'tools' is required"
+  for t in $(printf '%s' "$ROLE_TOOLS" | tr ',' ' '); do
+    case "$t" in
+      read|bash|grep|find|ls) ;;
+      edit|write) [ "$ROLE_ACCESS" = write ] || die "role file $f: access 'read' forbids tool '$t'" ;;
+      *) die "role file $f: unknown tool '$t'" ;;
+    esac
+  done
+}
+
+team_dir() { echo "$PI_PILOT_HOME/teams/$1/$2"; } # repo name
+
+valid_name() {
+  case "$1" in
+    ''|-*|.*|*..*|*.lock|*[!A-Za-z0-9._-]*) return 1 ;;
+  esac
+  return 0
+}
+
+human_size() { # bytes; prints KB/MB
+  local bytes="$1" kb mb
+  if [ "$bytes" -lt 1024 ]; then
+    echo "0KB"
+  elif [ "$bytes" -lt 1048576 ]; then
+    kb=$(( (bytes + 512) / 1024 ))
+    echo "${kb}KB"
+  else
+    mb=$(( (bytes + 524288) / 1048576 ))
+    echo "${mb}MB"
+  fi
+}
+
+is_protected() { # basename dir_type workers_string
+  local base="$1" dtype="$2" workers="$3" worker
+  # shellcheck disable=SC2086
+  for worker in $workers; do
+    case "$dtype" in
+      logs)
+        case "$base" in
+          "$worker".latest|"$worker".pid|"$worker".exit) return 0 ;;
+          "$worker"-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].*) return 0 ;;
+        esac ;;
+      tasks)
+        case "$base" in
+          "$worker"-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9].md) return 0 ;;
+        esac ;;
+      drafts)
+        case "$base" in
+          "$worker".md) return 0 ;;
+        esac ;;
+    esac
+  done
+  return 1
+}
+
+# Sets REPO_ROOT and REPO_NAME for the main repository containing $PWD.
+resolve_repo() {
+  local top common
+  top=$(git rev-parse --show-toplevel 2>/dev/null) || die "not inside a git repository"
+  common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || die "cannot resolve git common dir"
+  case "$common" in
+    */.git) REPO_ROOT="${common%/.git}" ;;
+    *) die "bare or unusual repository layout is not supported ($common)" ;;
+  esac
+  if [ -n "${PI_PILOT_WORKER_REPO:-}" ] && [ "$REPO_ROOT" = "$PI_PILOT_WORKER_REPO" ]; then
+    die "refusing to act on $REPO_ROOT from inside one of its workers"
+  fi
+  case "$top" in
+    "$PI_PILOT_HOME"/worktrees/*) die "refusing to run inside a worker worktree ($top); run from the main repository" ;;
+  esac
+  REPO_NAME=$(basename "$REPO_ROOT")
+  valid_name "$REPO_NAME" || die "unsupported repository directory name '$REPO_NAME' (use letters, digits, . _ -)"
+}
+
+repo_marker() { echo "$PI_PILOT_HOME/logs/$1/.repo-root"; }
+
+# Two repositories with the same directory name would share state; refuse that.
+# Records the owner on first use.
+claim_repo_name() {
+  local marker owner
+  marker=$(repo_marker "$REPO_NAME")
+  if [ -f "$marker" ]; then
+    owner=$(cat "$marker")
+    [ "$owner" = "$REPO_ROOT" ] && return 0
+    if [ -d "$owner/.git" ]; then
+      die "repo name '$REPO_NAME' already belongs to $owner; rename one of the directories (or remove $marker if that repo is gone)"
+    fi
+    info "repo name '$REPO_NAME' previously belonged to missing path $owner; reassigning to $REPO_ROOT"
+  fi
+  mkdir -p "$(dirname "$marker")" || die "cannot create $(dirname "$marker")"
+  printf '%s\n' "$REPO_ROOT" > "$marker"
+}
+
+# Sets REPO_NAME/REPO_ROOT from --repo (via the ownership marker) or the current repository.
+resolve_repo_name() {
+  if [ -n "${1:-}" ]; then
+    valid_name "$1" || die "invalid repo name: $1"
+    REPO_NAME="$1"
+    local marker
+    marker=$(repo_marker "$REPO_NAME")
+    [ -f "$marker" ] || die "unknown repo '$REPO_NAME' (no $marker)"
+    REPO_ROOT=$(cat "$marker")
+  else
+    resolve_repo
+    local marker
+    marker=$(repo_marker "$REPO_NAME")
+    if [ -f "$marker" ] && [ "$(cat "$marker")" != "$REPO_ROOT" ]; then
+      die "workers named under '$REPO_NAME' belong to $(cat "$marker"), not $REPO_ROOT"
+    fi
+  fi
+}
+
+set_paths() { # repo worker
+  WT_DIR="$PI_PILOT_HOME/worktrees/$1/$2"
+  TASK_DIR="$PI_PILOT_HOME/tasks/$1"
+  LOG_DIR="$PI_PILOT_HOME/logs/$1"
+  STATE_PREFIX="$LOG_DIR/$2"
+  BRANCH="agent/$2"
+  TMUX_SESSION=$(printf 'pi-%s-%s' "$1" "$2" | tr '.:' '__')
+}
+
+# ---------------------------------------------------------------- process ownership
+
+pid_alive() { [ -n "${1:-}" ] && kill -0 "$1" 2>/dev/null; }
+
+# True if PID is alive and its command line contains NEEDLE (guards against PID reuse).
+pid_owned() { # pid needle
+  pid_alive "$1" || return 1
+  ps -p "$1" -o command= 2>/dev/null | grep -qF -- "$2"
+}
+
+# Sets RUN_META, RUN_SESSION, RUN_PID, PI_PID for the latest run (empty when unknown).
+load_run_state() {
+  local ts=""
+  RUN_META=""; RUN_SESSION=""; RUN_PID=""; PI_PID=""
+  [ -f "$STATE_PREFIX.latest" ] && ts=$(cat "$STATE_PREFIX.latest")
+  [ -n "$ts" ] || return 0
+  RUN_META="$STATE_PREFIX-$ts.meta"
+  RUN_SESSION=$(sed -n 's/^SESSION_ID=//p' "$RUN_META" 2>/dev/null | head -n 1)
+  [ -n "$RUN_SESSION" ] || RUN_SESSION="pi-$(basename "$STATE_PREFIX")-$ts"
+  if [ -f "$STATE_PREFIX.pid" ]; then
+    RUN_PID=$(sed -n 1p "$STATE_PREFIX.pid")
+    PI_PID=$(sed -n 2p "$STATE_PREFIX.pid")
+  fi
+}
+
+runner_owned() { [ -n "$RUN_META" ] && pid_owned "$RUN_PID" "$RUN_META"; }
+pi_owned() { [ -n "$RUN_SESSION" ] && pid_owned "$PI_PID" "--session-id $RUN_SESSION"; }
+
+file_age() { # seconds since mtime
+  local m
+  # GNU stat first: on GNU, `stat -f` means filesystem status and would not fail.
+  m=$(stat -c %Y "$1" 2>/dev/null) || m=$(stat -f %m "$1" 2>/dev/null) || { echo 999999; return; }
+  echo $(( $(date +%s) - m ))
+}
+
+# Prints running | starting | finished | dead | none
+worker_state() {
+  load_run_state
+  [ -n "$RUN_META" ] || { echo none; return; }
+  [ -f "$STATE_PREFIX.exit" ] && { echo finished; return; }
+  if runner_owned || pi_owned; then echo running; return; fi
+  if [ "$(file_age "$RUN_META")" -lt "$STARTUP_GRACE_SECONDS" ]; then echo starting; return; fi
+  if tmux has-session -t "=$TMUX_SESSION" 2>/dev/null && [ ! -f "$STATE_PREFIX.pid" ]; then
+    echo starting; return
+  fi
+  echo dead
+}
+
+# Terminates the worker's Pi process group and runner, waiting briefly for them to exit.
+stop_worker() {
+  load_run_state
+  if pi_owned; then
+    kill -TERM -- "-$PI_PID" 2>/dev/null || kill -TERM "$PI_PID" 2>/dev/null
+  fi
+  if runner_owned; then
+    kill -TERM "$RUN_PID" 2>/dev/null
+  fi
+  local i=0
+  while [ $i -lt 20 ] && { pi_owned || runner_owned; }; do sleep 0.25; i=$((i + 1)); done
+  if pi_owned; then kill -KILL -- "-$PI_PID" 2>/dev/null || kill -KILL "$PI_PID" 2>/dev/null; fi
+  if runner_owned; then kill -KILL "$RUN_PID" 2>/dev/null; fi
+  return 0
+}
+
+# ---------------------------------------------------------------- policy
+
+# Prints the matched entry (including any @date) and returns 0; returns 1 if not found.
+find_in_list() { # needle, space-separated list (case-insensitive, ignores @date)
+  local needle item base
+  needle=$(lower "$1")
+  for item in $2; do
+    base="${item%%@*}"
+    [ "$(lower "$base")" = "$needle" ] && { printf '%s' "$item"; return 0; }
+  done
+  return 1
+}
+
+in_list() { # needle, space-separated list (case-insensitive, ignores @date)
+  find_in_list "$@" >/dev/null
+}
+
+is_zdr_repo() { # repo_root repo_name
+  load_models_lib
+  local haystack item
+  haystack=$(lower "$2 $(git -C "$1" config --get-regexp '^remote\..*\.url$' 2>/dev/null | awk '{print $2}' | tr '\n' ' ')")
+  for item in $(zdr_repos); do
+    case "$haystack" in *"$(lower "$item")"*) return 0 ;; esac
+  done
+  return 1
+}
+
+enforce_retention_policy() { # repo_root repo_name model
+  is_zdr_repo "$1" "$2" || return 0
+  load_models_lib
+  local provider="${3%%/*}" id="${3#*/}" entry date_part today warn_date
+  id="${id%%:*}"
+  if provider_is_local "$provider"; then return 0; fi
+  entry=$(find_in_list "$provider/$id" "$(zdr_models)") && {
+    date_part="${entry#*@}"
+    if [ "$date_part" != "$entry" ]; then
+      today=$(date +%Y-%m-%d)
+      if [ "$date_part" \< "$today" ]; then
+        die "repo '$2' ZDR allowlist entry for model '$provider/$id' expired on $date_part; zero-retention agreement has expired. Re-check the provider's privacy terms and update PI_PILOT_ZDR_MODELS"
+      fi
+      warn_date=$(date -d "+7 days" +%Y-%m-%d 2>/dev/null) || warn_date=$(date -v+7d +%Y-%m-%d 2>/dev/null) || warn_date=""
+      if [ -n "$warn_date" ] && { [ "$date_part" = "$warn_date" ] || [ "$date_part" \< "$warn_date" ]; }; then
+        info "warning: ZDR allowlist entry for model '$provider/$id' expires on $date_part; verify the provider's privacy terms"
+      fi
+    fi
+    return 0
+  }
+  if [ "$provider" = "opencode-go" ]; then
+    entry=$(find_in_list "$id" "$(zdr_models)") && {
+      date_part="${entry#*@}"
+      if [ "$date_part" != "$entry" ]; then
+        today=$(date +%Y-%m-%d)
+        if [ "$date_part" \< "$today" ]; then
+          die "repo '$2' ZDR allowlist entry for model '$id' expired on $date_part; zero-retention agreement has expired. Re-check the provider's privacy terms and update PI_PILOT_ZDR_MODELS"
+        fi
+        warn_date=$(date -d "+7 days" +%Y-%m-%d 2>/dev/null) || warn_date=$(date -v+7d +%Y-%m-%d 2>/dev/null) || warn_date=""
+        if [ -n "$warn_date" ] && { [ "$date_part" = "$warn_date" ] || [ "$date_part" \< "$warn_date" ]; }; then
+          info "warning: ZDR allowlist entry for model '$id' expires on $date_part; verify the provider's privacy terms"
+        fi
+      fi
+      return 0
+    }
+  fi
+  die "repo '$2' is a ZDR repository and requires a zero-data-retention model; '$3' is not in the ZDR allowlist (PI_PILOT_ZDR_MODELS, entries provider/model[@YYYY-MM-DD]) and is not local"
+}
+
+# ---------------------------------------------------------------- spawn
+
+rollback_spawn() {
+  git -C "$REPO_ROOT" worktree remove --force "$WT_DIR" >/dev/null 2>&1
+  git -C "$REPO_ROOT" worktree prune >/dev/null 2>&1
+  git -C "$REPO_ROOT" branch -D "$BRANCH" >/dev/null 2>&1
+  rm -f "$STATE_PREFIX.latest" "$STATE_PREFIX.pid" "$STATE_PREFIX.exit"
+  rmdir "$PI_PILOT_HOME/worktrees/$REPO_NAME" 2>/dev/null
+  if [ -n "${TEAM_DIR:-}" ]; then rm -rf "$TEAM_DIR"; fi
+  return 0
+}
+
+rollback_send() {
+  local prev_ts=""
+  if [ -f "$tj.prev" ]; then
+    mv "$tj.prev" "$tj"
+  fi
+  prev_ts=$(jq -r '.turn_ts | last' "$tj" 2>/dev/null) || prev_ts=""
+  rm -f "$STATE_PREFIX.latest"
+  if [ -n "$prev_ts" ] && [ "$prev_ts" != "null" ]; then
+    printf '%s\n' "$prev_ts" > "$STATE_PREFIX.latest"
+  fi
+  rm -f "$STATE_PREFIX-$ts.meta" "${task_copy:-}"
+  if [ -n "${PREV_EXIT:-}" ]; then
+    printf '%s\n' "$PREV_EXIT" > "$STATE_PREFIX.exit"
+  fi
+  return 0
+}
+
+write_meta() { # meta
+  local meta="$1"
+  {
+    printf 'REPO_NAME=%q\n' "$REPO_NAME"
+    printf 'REPO_ROOT=%q\n' "$REPO_ROOT"
+    printf 'WORKER=%q\n' "$worker"
+    printf 'TS=%q\n' "$ts"
+    printf 'MODEL=%q\n' "$model"
+    printf 'THINKING=%q\n' "$thinking"
+    printf 'BASE_REF=%q\n' "$base"
+    printf 'BASE_SHA=%q\n' "$base_sha"
+    printf 'TASK_SRC=%q\n' "$task"
+    printf 'TASK_COPY=%q\n' "$task_copy"
+    printf 'SESSION_ID=%q\n' "$SESSION_ID"
+    printf 'PI_BIN=%q\n' "$(command -v pi)"
+    printf 'USE_TMUX=%q\n' "$use_tmux"
+    printf 'PI_PILOT_HOME=%q\n' "$PI_PILOT_HOME"
+    printf 'PI_PILOT_CONTRACT=%q\n' "$PI_PILOT_CONTRACT"
+    printf 'KIND=%q\n' "$kind"
+    printf 'ROLE=%q\n' "$ROLE"
+    printf 'ROLE_TOOLS=%q\n' "$ROLE_TOOLS"
+    printf 'ACCESS=%q\n' "$ROLE_ACCESS"
+    printf 'PROMPT_MODE=%q\n' "$ROLE_PROMPT_MODE"
+    printf 'SYSTEM_FILE=%q\n' "$SYSTEM_FILE"
+    printf 'TURN=%q\n' "$TURN"
+    printf 'LIMITS=%q\n' "$limits"
+    printf 'RUN_PATH=%q\n' "$PATH"
+    local ext_bash="" ext quoted
+    for ext in ${extensions[@]+"${extensions[@]}"}; do
+      printf -v quoted '%q' "$ext"
+      ext_bash="${ext_bash:+$ext_bash }$quoted"
+    done
+    printf 'EXTENSIONS=(%s)\n' "$ext_bash"
+  } > "$meta" || return 1
+}
+
+launch_run() { # meta use_tmux self mode
+  local meta="$1" use_tmux="$2" self="$3" mode="$4"
+  if [ "$use_tmux" -eq 0 ]; then
+    exec /bin/bash "$self" _run "$meta"
+  fi
+  local session_existed=0
+  tmux has-session -t "=$TMUX_SESSION" 2>/dev/null && session_existed=1
+  if [ "$session_existed" -eq 1 ]; then
+    if ! tmux new-window -t "=$TMUX_SESSION" -n "turn-$TURN" -c "$WT_DIR" /bin/bash "$self" _run_tmux "$meta"; then
+      if [ "$mode" = "send" ]; then
+        tmux kill-window -t "=$TMUX_SESSION:turn-$TURN" 2>/dev/null
+        rollback_send
+      else
+        tmux kill-session -t "=$TMUX_SESSION" 2>/dev/null
+        rollback_spawn
+      fi
+      die "failed to create tmux window turn-$TURN in $TMUX_SESSION"
+    fi
+  else
+    if ! tmux new-session -d -s "$TMUX_SESSION" -c "$WT_DIR" /bin/bash "$self" _run_tmux "$meta"; then
+      if [ "$mode" = "send" ]; then
+        tmux kill-session -t "=$TMUX_SESSION" 2>/dev/null
+        rollback_send
+      else
+        tmux kill-session -t "=$TMUX_SESSION" 2>/dev/null
+        rollback_spawn
+      fi
+      die "failed to start tmux session $TMUX_SESSION"
+    fi
+  fi
+  local i=0 state
+  while [ $i -lt $((STARTUP_GRACE_SECONDS * 4)) ]; do
+    state=$(worker_state)
+    [ "$state" = "running" ] || [ "$state" = "finished" ] && break
+    if ! tmux has-session -t "=$TMUX_SESSION" 2>/dev/null; then break; fi
+    sleep 0.25; i=$((i + 1))
+  done
+  state=$(worker_state)
+  if [ "$state" != "running" ] && [ "$state" != "finished" ]; then
+    local pane
+    pane=$(tmux capture-pane -p -t "$TMUX_SESSION" 2>/dev/null | grep -v '^$' | tail -n 15)
+    if [ "$mode" = "send" ]; then
+      if [ "$session_existed" -eq 1 ]; then
+        tmux kill-window -t "=$TMUX_SESSION:turn-$TURN" 2>/dev/null
+      else
+        tmux kill-session -t "=$TMUX_SESSION" 2>/dev/null
+      fi
+      rollback_send
+    else
+      tmux kill-session -t "=$TMUX_SESSION" 2>/dev/null
+      rollback_spawn
+    fi
+    die "worker did not start in tmux (state: $state). Pane output:
+$pane"
+  fi
+  info "running in tmux session '$TMUX_SESSION' (attach: tmux attach -t $TMUX_SESSION)"
+  info "wait for completion: $PROG wait $worker"
+}
+
+# "<provider/model>\t<reason>" for a role: the ratings suggestion, else the tier default.
+_pick_model() { # role tier zdr
+  local pick
+  pick=$(ratings_spawn_pick "$1" "$2" "$3")
+  [ -n "$pick" ] || pick=$(default_model "$2" ${3:+"$3"}) || return 1
+  printf '%s\n' "$pick"
+}
+
+# Leaving a local model can cost money and sends the task to another provider, so spawn never
+# does it alone. Exit 75 means: somebody has to decide.
+_stop_local_down() { # model next_model task_copy
+  local p="${1%%/*}" in out price=""
+  rm -f "$3"
+  echo "$PROG: error: the local server of $p does not respond ($(local_base_url "$p")); $1 was not started" >&2
+  if [ -n "$2" ]; then
+    in=$(_catalog_field "${2%%/*}" "${2#*/}" 6); out=$(_catalog_field "${2%%/*}" "${2#*/}" 7)
+    [ -z "$in$out" ] || price=" (USD per 1M tokens: ${in:-?} in, ${out:-?} out)"
+    echo "  next option: $2$price" >&2
+    echo "  decision needed: start the local server and repeat the command, or repeat it with --model $2" >&2
+  else
+    echo "  no other model is ready; start the local server and repeat the command" >&2
+  fi
+  exit 75
+}
+
+cmd_spawn() {
+  local worker="" task="" message="" prompt_file="" role="" model="" thinking="" base="HEAD" use_tmux=0
+  local limits="${PI_PILOT_LIMITS:-$DEFAULT_LIMITS}"
+  local -a extensions=()
+  worker="${1:-}"; [ $# -gt 0 ] && shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --task) need_val "$@"; task="$2"; shift 2 ;;
+      --message) need_val "$@"; message="$2"; shift 2 ;;
+      --prompt-file) need_val "$@"; prompt_file="$2"; shift 2 ;;
+      --role) need_val "$@"; role="$2"; shift 2 ;;
+      --model) need_val "$@"; model="$2"; shift 2 ;;
+      --thinking) need_val "$@"; thinking="$2"; shift 2 ;;
+      --extension) need_val "$@"; extensions+=("$2"); shift 2 ;;
+      --limits) need_val "$@"; limits="$2"; shift 2 ;;
+      --base) need_val "$@"; base="$2"; shift 2 ;;
+      --tmux) use_tmux=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage_die "unknown argument: $1" ;;
+    esac
+  done
+  [ -n "$worker" ] || usage_die "missing <name>"
+  valid_name "$worker" || die "invalid worker name '$worker' (letters, digits, . _ -; no leading '.' or '-', no '..', no '.lock' suffix)"
+  if [ -n "$task" ] && [ -n "$message" ]; then usage_die "use --task or --message, not both"; fi
+  [ -n "$task" ] || [ -n "$message" ] || usage_die "missing --task or --message"
+  [ -z "$task" ] || [ -f "$task" ] || die "task file not found: $task"
+  [ -z "$prompt_file" ] || [ -r "$prompt_file" ] || die "cannot read $prompt_file"
+  case "$model" in -*|*[!A-Za-z0-9._:/-]*) die "invalid --model '$model'" ;; esac
+  [ -z "$model" ] || case "$model" in */?*) ;; *) die "--model must be <provider>/<id>, got '$model'" ;; esac
+  case "$(lower "$model")" in *muse-spark*) die "Muse Spark models are not allowed for workers" ;; esac
+  case "$base" in -*) die "invalid --base '$base'" ;; esac
+  case "$thinking" in -*) die "invalid --thinking '$thinking'" ;; esac
+  limits_or_die "$limits"
+  load_models_lib
+  local extension_source
+  for extension_source in ${extensions[@]+"${extensions[@]}"}; do extension_source_valid "$extension_source"; done
+
+  require_cmd git; require_cmd jq; require_cmd pi; require_cmd perl
+  [ "$use_tmux" -eq 1 ] && require_cmd tmux
+  [ -f "$PI_PILOT_CONTRACT" ] || die "worker contract not found: $PI_PILOT_CONTRACT"
+
+  resolve_repo
+  set_paths "$REPO_NAME" "$worker"
+
+  local ts task_copy
+  ts=$(date +%Y%m%d-%H%M%S)
+  task_copy="$TASK_DIR/$worker-$ts.md"
+  mkdir -p "$(dirname "$WT_DIR")" "$TASK_DIR" "$LOG_DIR" || die "cannot create state directories under $PI_PILOT_HOME"
+  if [ -n "$task" ]; then
+    cp "$task" "$task_copy" || die "cannot copy task to $task_copy"
+  else
+    printf '%s\n' "$message" > "$task_copy" || die "cannot write $task_copy"
+  fi
+  task=$(cd "$(dirname "$task_copy")" && pwd -P)/$(basename "$task_copy")
+
+  local kind
+  if [ -z "$role" ]; then
+    if [ "$(task_kind "$task_copy")" = research ]; then role=researcher; else role=implementer; fi
+  fi
+  ROLE="$role"
+  load_role "$role"
+  if [ "$ROLE_ACCESS" = read ]; then kind=research; else kind=change; fi
+  local z=""
+  if is_zdr_repo "$REPO_ROOT" "$REPO_NAME"; then z=zdr; fi
+  local explicit="$model" pick=""
+  LOCAL_DOWN=""
+  load_ratings_lib
+  if [ -z "$model" ]; then
+    pick=$(_pick_model "$role" "$ROLE_TIER" "$z") || die "no ready model for tier $ROLE_TIER (pi-pilot models --providers shows why)"
+    model=${pick%%	*}
+  fi
+  while local_provider_down "${model%%/*}"; do
+    LOCAL_DOWN="$LOCAL_DOWN ${model%%/*}"
+    pick=$(_pick_model "$role" "$ROLE_TIER" "$z" 2>/dev/null) || pick=""
+    if [ -n "$explicit" ] || [ -z "$pick" ] || ! provider_is_local "${pick%%/*}"; then
+      _stop_local_down "$model" "${pick%%	*}" "$task_copy"
+    fi
+    info "warning: the local server of ${model%%/*} does not respond; using another local model"
+    model=${pick%%	*}
+  done
+  [ -n "$explicit" ] || info "model: $model (${pick#*	})"
+  if [ -z "$thinking" ] && [ -n "$ROLE_THINKING" ]; then thinking="$ROLE_THINKING"; fi
+  case "$model" in -*|*[!A-Za-z0-9._:/-]*) die "invalid --model '$model'" ;; esac
+  case "$model" in */?*) ;; *) die "--model must be <provider>/<id>, got '$model'" ;; esac
+  case "$(lower "$model")" in *muse-spark*) die "Muse Spark models are not allowed for workers" ;; esac
+  load_models_lib
+  local mt
+  mt=$(model_tier "$model")
+  case "$mt" in
+    block) die "model $model is blocked by policy" ;;
+    free-unapproved) die "$model is a free hosted model and needs explicit approval: pi-pilot models approve $model (ask the user first)" ;;
+    unrated) info "warning: $model is not rated in the model policy (pi-pilot models set tier …)" ;;
+  esac
+  local prov
+  prov=${model%%/*}
+  if provider_exhausted "$prov" >/dev/null 2>&1; then
+    local reason pick
+    reason=$(provider_exhausted "$prov" 2>/dev/null)
+    pick=$(default_model "$ROLE_TIER" ${z:+"$z"} 2>/dev/null) || pick=""
+    if [ -n "$pick" ]; then
+      info "warning: provider exhausted ($reason); failover pick: ${pick%%	*}"
+    else
+      info "warning: provider exhausted ($reason); no failover model available"
+    fi
+  fi
+  if [ "$(_policy_budget_spec "$prov" 2>/dev/null)" = go-usage ]; then
+    local win winpct winreset winreset_time
+    while read -r win winpct winreset; do
+      [ "$win" = 5h ] || continue
+      case "$winpct" in ''|*[!0-9]*) continue ;; esac
+      if [ "$winpct" -ge 80 ]; then
+        winreset_time=$(_go_resets_human "$winreset")
+        info "warning: $prov 5h window at $winpct% (resets $winreset_time); this run spends from it"
+      fi
+      break
+    done < <(go_usage_windows 2>/dev/null)
+  fi
+  enforce_retention_policy "$REPO_ROOT" "$REPO_NAME" "$model"
+
+  [ -e "$WT_DIR" ] && die "worker '$worker' already exists for repo '$REPO_NAME' ($WT_DIR)"
+  git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH" && die "branch $BRANCH already exists in $REPO_ROOT"
+  if [ "$use_tmux" -eq 1 ] && tmux has-session -t "=$TMUX_SESSION" 2>/dev/null; then
+    die "tmux session $TMUX_SESSION already exists"
+  fi
+  local base_sha
+  base_sha=$(git -C "$REPO_ROOT" rev-parse --verify --quiet --end-of-options "$base^{commit}") || die "base ref not found: $base"
+
+  local provider auth auth_provider
+  provider="${model%%/*}"
+  load_models_lib
+  auth_provider=$(policy_auth_provider "$provider")
+  auth=$(provider_auth_status "$provider")
+  [ "$auth" = "ready" ] || die "pi auth check --provider $auth_provider returned '${auth:-<empty>}', expected 'ready'"
+  local ext_path
+  if ext_path=$(policy_extension_path "$provider"); then
+    extension_source_valid "$ext_path"
+  fi
+
+  claim_repo_name
+
+  if [ -n "$(git --no-optional-locks -C "$REPO_ROOT" status --porcelain 2>/dev/null)" ]; then
+    info "warning: main repo has uncommitted changes; the worker starts from $base and will not see them"
+  fi
+
+  rm -f "$STATE_PREFIX.exit" "$STATE_PREFIX.pid" "$STATE_PREFIX.latest"
+  if ! git -C "$REPO_ROOT" worktree add --quiet -b "$BRANCH" "$WT_DIR" "$base_sha"; then
+    rm -f "$task_copy"
+    die "git worktree add failed"
+  fi
+
+  TEAM_DIR=$(team_dir "$REPO_NAME" "$worker")
+  mkdir -p "$TEAM_DIR" || { rollback_spawn; die "cannot create $TEAM_DIR"; }
+  SYSTEM_FILE="$TEAM_DIR/system.md"
+  { role_body "$ROLE_FILE"; if [ -n "$prompt_file" ]; then echo; cat "$prompt_file"; fi; } > "$SYSTEM_FILE" \
+    || { rollback_spawn; die "cannot write $SYSTEM_FILE"; }
+  SESSION_ID="pi-$worker-$ts"; TURN=1
+  local extensions_json
+  extensions_json=$(printf '%s\n' ${extensions[@]+"${extensions[@]}"} | jq -Rsc 'split("\n") | map(select(length > 0))')
+  jq -n --argjson extensions "$extensions_json" --arg name "$worker" --arg repo "$REPO_NAME" --arg role "$ROLE" --arg model "$model" \
+    --arg thinking "$thinking" --arg session "$SESSION_ID" --arg worktree "$WT_DIR" --arg branch "$BRANCH" \
+    --arg base "$base@$base_sha" --arg access "$ROLE_ACCESS" --arg pm "$ROLE_PROMPT_MODE" --arg ts "$ts" --arg limits "$limits" \
+    --arg created "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+    '{name: $name, repo: $repo, role: $role, model: $model,
+      thinking: (if $thinking == "" then null else $thinking end), extensions: $extensions, session: $session, transport: "turn",
+      worktree: $worktree, branch: $branch, base: $base, access: $access, prompt_mode: $pm, limits: $limits,
+      turns: 1, turn_ts: [$ts], created: $created}' > "$TEAM_DIR/teammate.json" \
+    || { rollback_spawn; die "cannot write $TEAM_DIR/teammate.json"; }
+
+  local meta self
+  meta="$STATE_PREFIX-$ts.meta"
+  self=$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")
+
+  write_meta "$meta" || { rollback_spawn; die "cannot write $meta"; }
+  echo "$ts" > "$STATE_PREFIX.latest"
+
+  info "worker '$worker' → $WT_DIR (branch $BRANCH, model $model)"
+
+  launch_run "$meta" "$use_tmux" "$self" spawn
+}
+
+# ---------------------------------------------------------------- _run (internal)
+
+RUN_FINISHED=0
+RUN_PI_PID=""
+RUN_TAIL_PID=""
+RUN_TIMER_PID=""
+
+stop_kill_timer() {
+  [ -n "$RUN_TIMER_PID" ] || return 0
+  kill "$RUN_TIMER_PID" 2>/dev/null
+  wait "$RUN_TIMER_PID" 2>/dev/null
+  RUN_TIMER_PID=""
+}
+
+# Last-resort limit: kill the whole Pi process group when the turn passes LIMIT_KILL_S.
+start_kill_timer() {
+  [ -n "${LIMIT_KILL_S:-}" ] || return 0
+  local pid="$RUN_PI_PID"
+  (
+    # sleep runs in the background so TERM reaches this subshell's trap at once and bash prints
+    # no "Terminated" job notice.
+    trap 'kill "$sp" 2>/dev/null; exit 0' TERM
+    sleep "$LIMIT_KILL_S" & sp=$!
+    wait "$sp"
+    kill -0 "$pid" 2>/dev/null || exit 0
+    printf '{"event":"kill","reason":"turn exceeded the %ss limit","elapsedMs":%s}\n' "$LIMIT_KILL_S" "$((LIMIT_KILL_S * 1000))" >> "$WD_LOG"
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+    sleep 5
+    kill -KILL -- "-$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null
+  ) &
+  RUN_TIMER_PID=$!
+}
+
+watchdog_killed() { [ -s "${WD_LOG:-}" ] && grep -q '"event":"kill"' "$WD_LOG"; }
+
+finish_run() { # code
+  [ "$RUN_FINISHED" -eq 1 ] && return 0
+  RUN_FINISHED=1
+  [ -n "$RUN_TAIL_PID" ] && kill "$RUN_TAIL_PID" 2>/dev/null
+  stop_kill_timer
+  echo "$1" > "$STATE_PREFIX.exit"
+  rm -f "$STATE_PREFIX.pid"
+}
+
+on_run_signal() { # code
+  if [ -n "$RUN_PI_PID" ]; then
+    kill -TERM -- "-$RUN_PI_PID" 2>/dev/null || kill -TERM "$RUN_PI_PID" 2>/dev/null
+  fi
+  write_summary "$1" "interrupted by signal" 2>/dev/null
+  finish_run "$1"
+  exit "$1"
+}
+
+cmd_run() {
+  local meta="${1:-}"
+  [ -f "$meta" ] || die "meta file not found: $meta"
+  local -a EXTENSIONS=()
+  # shellcheck disable=SC1090
+  . "$meta"
+  PATH="$RUN_PATH"; export PATH
+  set_paths "$REPO_NAME" "$WORKER"
+
+  JSONL="$STATE_PREFIX-$TS.jsonl"
+  STDERR_LOG="$STATE_PREFIX-$TS.stderr.log"
+  SUMMARY="$STATE_PREFIX-$TS.summary.md"
+  WD_LOG="$STATE_PREFIX-$TS.watchdog.jsonl"
+  # Metas written before limits existed run without them.
+  parse_limits "${LIMITS:-off}" || parse_limits off
+
+  trap 'finish_run 1' EXIT
+  trap 'on_run_signal 130' INT
+  trap 'on_run_signal 143' TERM
+  trap 'on_run_signal 129' HUP
+
+  echo "$$" > "$STATE_PREFIX.pid"
+  cd "$WT_DIR" || die "worktree missing: $WT_DIR"
+
+  export TMPDIR="$PI_PILOT_HOME/tmp/$REPO_NAME/$WORKER"
+  mkdir -p "$TMPDIR"
+
+  local worker_home="$TMPDIR/pi-pilot-home"
+  mkdir -p "$worker_home"
+
+  local runtime_note
+  runtime_note="Runtime context: you are teammate '$WORKER' (role ${ROLE:-implementer}), turn ${TURN:-1}. Your working tree is $WT_DIR on branch $BRANCH. Write only inside this directory; outside it, read only the attached file and absolute paths the task explicitly lists for reading. Temporary files go in $TMPDIR (already set); never write to /tmp or anywhere else outside your working tree and $TMPDIR."
+
+  local tools="${ROLE_TOOLS:-read,bash,edit,write,grep,find,ls}"
+  [ "${KIND:-change}" = "research" ] && [ -z "${ROLE_TOOLS:-}" ] && tools="read,bash,grep,find,ls"
+  set -- --mode json \
+    --model "$MODEL" \
+    --session-id "$SESSION_ID" \
+    --no-approve \
+    --no-extensions --no-skills --no-prompt-templates \
+    --tools "$tools"
+  # Explicit sources are the only extensions loaded on top of --no-extensions.
+  local ext_path ext_source duplicate seen
+  local -a seen_extensions=()
+  load_models_lib
+  if ext_path=$(policy_extension_path "${MODEL%%/*}"); then
+    set -- "$@" --extension "$ext_path"
+    seen_extensions+=("$ext_path")
+  fi
+  if [ -n "$LIMIT_WARN_S" ]; then
+    local wd_ext
+    wd_ext="$(asset_dir)/extensions/pi-pilot-watchdog.ts"
+    if [ -f "$wd_ext" ]; then
+      set -- "$@" --extension "$wd_ext"
+      seen_extensions+=("$wd_ext")
+      export PI_PILOT_WATCHDOG_WARN_MS=$((LIMIT_WARN_S * 1000)) PI_PILOT_WATCHDOG_CUT_MS=$((LIMIT_CUT_S * 1000))
+      export PI_PILOT_WATCHDOG_LOG="$WD_LOG" PI_PILOT_WATCHDOG_TOOLS="$tools"
+    else
+      info "warning: watchdog extension not found ($wd_ext); only the kill limit applies"
+    fi
+  fi
+  # Policy worker extensions (every worker), then the teammate's own --extension sources.
+  local -a worker_extensions=()
+  while IFS= read -r ext_source; do
+    [ -n "$ext_source" ] && worker_extensions+=("$ext_source")
+  done < <(policy_worker_extensions)
+  for ext_source in ${worker_extensions[@]+"${worker_extensions[@]}"} ${EXTENSIONS[@]+"${EXTENSIONS[@]}"}; do
+    duplicate=no
+    for seen in ${seen_extensions[@]+"${seen_extensions[@]}"}; do [ "$seen" = "$ext_source" ] && duplicate=yes; done
+    if [ "$duplicate" = no ]; then
+      set -- "$@" --extension "$ext_source"
+      seen_extensions+=("$ext_source")
+    fi
+  done
+  # pi-lens injects lint/format findings into the context; on a local server, keep them in place
+  # so the exact-prefix prompt cache survives. The flag only exists while pi-lens is loaded.
+  local lens=no
+  for seen in ${seen_extensions[@]+"${seen_extensions[@]}"}; do
+    case "$seen" in npm:pi-lens|npm:pi-lens@*|*/pi-lens|*/pi-lens/) lens=yes ;; esac
+  done
+  if [ "$lens" = yes ] && provider_is_local "${MODEL%%/*}"; then
+    set -- "$@" --lens-retain-injections
+  fi
+  if [ -n "${SYSTEM_FILE:-}" ]; then
+    if [ "${PROMPT_MODE:-append}" = "replace" ]; then
+      set -- "$@" --system-prompt "$(cat "$SYSTEM_FILE")"
+    else
+      set -- "$@" --append-system-prompt "$SYSTEM_FILE"
+    fi
+  fi
+  set -- "$@" --append-system-prompt "$PI_PILOT_CONTRACT"
+  set -- "$@" --append-system-prompt "$runtime_note"
+  [ -n "$THINKING" ] && set -- "$@" --thinking "$THINKING"
+  if [ "${TURN:-1}" = "1" ]; then
+    set -- "$@" "@$TASK_COPY" "Execute the task described in the attached file, following the worker contract."
+  else
+    set -- "$@" "@$TASK_COPY" "This is turn $TURN. The attached file is the orchestrator's next message; continue from the conversation so far, following the worker contract."
+  fi
+
+  : > "$JSONL"
+  # Pi runs in its own session/process group so the whole tree can be terminated together.
+  # It writes straight to the log file; progress display (tmux) only tails that file.
+  # The worker gets its own state directory: anything it runs (tests included) must never reach
+  # the live one. The two other variables let a nested pi-pilot refuse the live targets.
+  PI_PILOT_LIVE_HOME="$PI_PILOT_HOME" PI_PILOT_WORKER_REPO="$REPO_ROOT" PI_PILOT_HOME="$worker_home" \
+    perl -MPOSIX -e 'POSIX::setsid(); exec { $ARGV[0] } @ARGV or die "exec failed: $!\n"' \
+    "$PI_BIN" "$@" </dev/null >"$JSONL" 2>"$STDERR_LOG" &
+  RUN_PI_PID=$!
+  printf '%s\n%s\n' "$$" "$RUN_PI_PID" > "$STATE_PREFIX.pid"
+  start_kill_timer
+
+  if [ "$USE_TMUX" = "1" ]; then
+    tail -n +1 -f "$JSONL" > >(progress_filter) 2>/dev/null &
+    RUN_TAIL_PID=$!
+  fi
+
+  local code=0
+  wait "$RUN_PI_PID"
+  code=$?
+  RUN_PI_PID=""
+  stop_kill_timer
+  if [ -n "$RUN_TAIL_PID" ]; then
+    sleep 1
+    kill "$RUN_TAIL_PID" 2>/dev/null
+    RUN_TAIL_PID=""
+  fi
+
+  local failure
+  failure=$(detect_failure)
+  if [ "$code" -eq 0 ] && [ -n "$failure" ]; then
+    code=3
+  fi
+  if watchdog_killed; then
+    failure="watchdog: turn killed after $((LIMIT_KILL_S / 60))m$((LIMIT_KILL_S % 60))s (limits ${LIMITS})${failure:+; $failure}"
+    code=3
+  fi
+
+  local QUOTA_HIT=0 quota_text
+  if [ -n "$failure" ]; then
+    quota_text=$(lower "$failure")
+    if printf '%s' "$quota_text" | grep -Eq '(^|[^0-9])402([^0-9]|$)'; then
+      QUOTA_HIT=1
+    elif printf '%s' "$quota_text" | grep -Eq '(^|[^0-9])403([^0-9]|$)' \
+      && printf '%s' "$quota_text" | grep -Eq 'subscription (has )?(ended|expired|lapsed)|subscription (is )?(inactive|cancell?ed)|no active subscription'; then
+      QUOTA_HIT=1
+    elif printf '%s' "$quota_text" | grep -Eq '(^|[^0-9])429([^0-9]|$)' \
+      && printf '%s' "$quota_text" | grep -Eq 'quota|limit|exceeded|insufficient|billing|credits'; then
+      QUOTA_HIT=1
+    fi
+  fi
+  if [ "$QUOTA_HIT" -eq 1 ]; then
+    load_models_lib
+    provider_mark_quota "${MODEL%%/*}" "$failure"
+  fi
+
+  local research_violation=0
+  if [ "${KIND:-change}" = "research" ]; then
+    local changed commits
+    changed=$(git --no-optional-locks -C "$WT_DIR" status --porcelain 2>/dev/null)
+    commits=$(git -C "$WT_DIR" log --oneline "$BASE_SHA..HEAD" 2>/dev/null)
+    if [ -n "$changed" ] || [ -n "$commits" ]; then
+      research_violation=1
+      [ "$code" -eq 0 ] && code=3
+    fi
+  fi
+
+  write_summary "$code" "$failure" "$research_violation"
+  finish_run "$code"
+  trap - EXIT INT TERM HUP
+
+  cat "$SUMMARY"
+  return "$code"
+}
+
+cmd_run_tmux() {
+  local code=0
+  ( cmd_run "$@" )
+  code=$?
+  echo
+  echo "[pi-pilot] finished with exit $code. Press Enter to close."
+  read -r _
+  exit "$code"
+}
+
+auth_hint() { # text provider; prints a Credentials hint if an auth failure is detected
+  local text provider
+  text=$(lower "$1")
+  provider="${2:-opencode-go}"
+  if [ "$provider" != "opencode-go" ]; then
+    case "$text" in
+      *api_key_expired*|*authentication_error*|*401*|*invalid\ api\ key*)
+        echo "Credentials: $provider credentials expired or invalid — run: pi auth login $provider"
+        return ;;
+    esac
+    return
+  fi
+  case "$text" in
+    *api_key_expired*)
+      echo "Credentials: OpenCode Go API key expired — rotate it (macOS Keychain item opencode-go, Linux/WSL ~/.pi/agent/auth.json)."
+      return ;;
+  esac
+  case "$text" in
+    *authentication_error*)
+      echo "Credentials: OpenCode Go API key invalid — rotate it (macOS Keychain item opencode-go, Linux/WSL ~/.pi/agent/auth.json)."
+      return ;;
+  esac
+  case "$text" in
+    *401*)
+      case "$text" in
+        *"invalid api key"*)
+          echo "Credentials: OpenCode Go API key invalid — rotate it (macOS Keychain item opencode-go, Linux/WSL ~/.pi/agent/auth.json)."
+          return ;;
+      esac ;;
+  esac
+}
+
+progress_filter() {
+  jq -R -r --unbuffered '
+    fromjson? | objects |
+    if .type == "tool_execution_start" then
+      "▸ \(.toolName) \((.args.command // .args.path // .args.file_path // "") | tostring | .[0:160])"
+    elif .type == "auto_retry_start" then "↻ retry \(.attempt)/\(.maxAttempts): \(.errorMessage)"
+    elif .type == "agent_settled" then "✓ settled"
+    else empty end' 2>/dev/null
+  cat >/dev/null # keep draining if jq ever exits early
+}
+
+# Emits the events the summary needs as a JSON array; tolerant of non-JSON lines and
+# avoids loading streaming deltas (message_update) into memory.
+relevant_events() {
+  { grep -E '"type":"(message_end|tool_execution_start|tool_execution_end|auto_retry_end|agent_settled)"' "$JSONL" 2>/dev/null || true; } |
+    jq -R -n '[inputs | fromjson? | objects]'
+}
+
+# Prints a reason when the run did not produce a usable result; empty otherwise.
+detect_failure() {
+  [ -s "$JSONL" ] || { echo "empty event stream"; return; }
+  relevant_events | jq -r '
+    ([.[] | select(.type == "message_end" and .message.role? == "assistant") | .message] | last) as $m
+    | ([.[] | select(.type == "auto_retry_end" and .success == false) | .finalError] | last) as $retry
+    | (any(.[]; .type == "agent_settled")) as $settled
+    | if $m == null then "no assistant message"
+      elif $m.stopReason != "stop" then
+        "assistant stopReason=\($m.stopReason)\(if $m.errorMessage then ": " + ($m.errorMessage | tostring) else "" end)"
+      elif $retry != null then "retries exhausted: \($retry)"
+      elif ($settled | not) then "run did not settle (no agent_settled event)"
+      else empty end' 2>/dev/null || echo "unparseable event stream"
+}
+
+write_summary() { # code failure [violation]
+  local code="$1" failure="$2" violation="${3:-0}" changed commits auth check_text
+  changed=$(git --no-optional-locks -C "$WT_DIR" status --porcelain 2>/dev/null)
+  commits=$(git -C "$WT_DIR" log --oneline "$BASE_SHA..HEAD" 2>/dev/null)
+  {
+    echo "# Pi worker: $WORKER"
+    echo
+    echo "- Repo: $REPO_NAME ($REPO_ROOT)"
+    echo "- Branch: $BRANCH (base $BASE_REF @ ${BASE_SHA:0:12})"
+    echo "- Worktree: $WT_DIR"
+    echo "- Model: $MODEL${THINKING:+ (thinking $THINKING)}"
+    [ -n "${ROLE:-}" ] && echo "- Role: $ROLE"
+    echo "- Session: $SESSION_ID"
+    echo "- Task: $TASK_COPY"
+    echo "- Events: $JSONL"
+    echo "- Exit code: $code"
+    [ -n "$failure" ] && { echo; echo "Failure:"; echo '```text'; echo "$failure"; echo '```'; }
+    if [ "${QUOTA_HIT:-0}" -eq 1 ]; then
+      local tier pick pick_model role_f
+      tier=""
+      role_f=$(role_file "$ROLE" 2>/dev/null) && tier=$(role_field "$role_f" tier 2>/dev/null)
+      pick=""
+      if [ -n "$tier" ]; then
+        pick=$(default_model "$tier" 2>/dev/null) || pick=""
+      fi
+      echo
+      echo -n "Provider exhausted: ${MODEL%%/*} (quota/billing error)."
+      if [ -n "$pick" ]; then
+        pick_model=${pick%%	*}
+        echo -n " Failover pick for tier $tier: $pick_model. To continue this work: pi-pilot spawn ${WORKER}-2 --role ${ROLE} --base agent/${WORKER} --message \"<continue from the previous teammate's state>\""
+      fi
+      echo
+    fi
+    check_text="$failure"
+    [ -s "$STDERR_LOG" ] && check_text="$check_text $(cat "$STDERR_LOG")"
+    auth=$(auth_hint "$check_text" "${MODEL%%/*}")
+    [ -n "$auth" ] && { echo; echo "$auth"; }
+    if [ -s "${WD_LOG:-}" ]; then
+      echo
+      echo "## Watchdog (limits ${LIMITS:-off})"
+      echo
+      jq -r '"- \(.elapsedMs / 1000 | floor / 60 | floor)m\(.elapsedMs / 1000 | floor % 60)s \(.event): \(.reason)\(if .calls then " (after \(.calls) tool calls)" else "" end)"' \
+        "$WD_LOG" 2>/dev/null || echo "_could not parse ${WD_LOG}_"
+      echo
+      echo "The watchdog intervened because the worker ran long or went in circles. Read its questions and failing command below, then answer with \`pi-pilot send\` (give the exact fix, pattern, or decision it lacked), or split the task."
+    fi
+    echo
+    if [ -s "$JSONL" ]; then
+      relevant_events | jq -r '
+        [.[] | select(.type == "message_end" and .message.role? == "assistant") | .message] as $msgs
+        | ($msgs | map(.usage.cost.total // 0) | add // 0) as $cost
+        | ($msgs | map(.usage.input // 0) | add // 0) as $in
+        | ($msgs | map(.usage.output // 0) | add // 0) as $outp
+        | [.[] | select(.type == "tool_execution_start")] as $tools
+        | [.[] | select(.type == "tool_execution_end" and .isError == true)] as $terr
+        | "## Stats\n\n- Turns: \($msgs | length)\n- Tokens: in \($in), out \($outp)\n- Cost (USD): \($cost * 1000000 | round / 1000000)\n- Tool calls: \($tools | length) (\($tools | group_by(.toolName // "?") | map("\(.[0].toolName // "?")×\(length)") | join(", ")))\n- Tool errors: \($terr | length)\n",
+          "## Bash commands run by the worker\n",
+          ( [$tools[] | select(.toolName == "bash") | (.args.command? // "" | tostring)] as $cmds
+            | if ($cmds | length) == 0 then "_none_"
+              else "```bash\n" + ($cmds | map(gsub("\n"; " ⏎ ") | .[0:300]) | join("\n")) + "\n```" end ),
+          "\n## Final worker response\n",
+          ( ($msgs | last) as $m
+            | if $m == null then "_no assistant message_"
+              else ([$m.content[]? | objects | select(.type == "text") | (.text // "" | tostring)] | join("\n")) end )
+      ' 2>/dev/null || echo "_could not parse ${JSONL}_"
+    else
+      echo "_no events recorded_"
+    fi
+    echo
+    echo "## Working tree changes (uncommitted)"
+    echo
+    if [ -n "$changed" ]; then echo '```'; echo "$changed"; echo '```'; else echo "_none_"; fi
+    if [ -n "$commits" ]; then
+      echo
+      echo "## Commits on $BRANCH (contract violation: workers must not commit)"
+      echo
+      echo '```'; echo "$commits"; echo '```'
+    fi
+    if [ "$violation" -eq 1 ]; then
+      echo
+      echo "## Contract violation (research tasks must not create, modify, or delete files or commits)"
+      echo
+      echo 'Research runs must be read-only. Undo any working-tree changes or commits before reporting results.'
+    fi
+    if [ -s "$STDERR_LOG" ]; then
+      echo
+      echo "## Pi stderr (tail)"
+      echo
+      echo '```'; tail -n 20 "$STDERR_LOG"; echo '```'
+    fi
+  } > "$SUMMARY"
+}
+
+# ---------------------------------------------------------------- status
+
+cmd_status() {
+  local only_repo=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --repo) need_val "$@"; only_repo="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage_die "unknown argument: $1" ;;
+    esac
+  done
+  local root="$PI_PILOT_HOME/worktrees" any=0 repo_dir wt repo worker state ts model changed role turns tj
+  [ -d "$root" ] || { echo "no workers"; return 0; }
+  for repo_dir in "$root"/*; do
+    [ -d "$repo_dir" ] || continue
+    repo=$(basename "$repo_dir")
+    [ -n "$only_repo" ] && [ "$repo" != "$only_repo" ] && continue
+    for wt in "$repo_dir"/*; do
+      [ -d "$wt" ] || continue
+      worker=$(basename "$wt")
+      set_paths "$repo" "$worker"
+      tj="$(team_dir "$repo" "$worker")/teammate.json"
+      role="-"; turns="-"
+      [ -f "$tj" ] && { role=$(jq -r .role "$tj"); turns=$(jq -r .turns "$tj"); }
+      if [ "$any" -eq 0 ]; then
+        printf '%-20s %-20s %-20s %-12s %-10s %-34s %-8s %s\n' REPO WORKER ROLE TURNS STATE MODEL CHANGED SUMMARY
+        any=1
+      fi
+      state=$(worker_state)
+      [ "$state" = "finished" ] && state="exit:$(cat "$STATE_PREFIX.exit")"
+      ts=""; model="?"
+      [ -f "$STATE_PREFIX.latest" ] && ts=$(cat "$STATE_PREFIX.latest")
+      if [ -n "$ts" ] && [ -f "$STATE_PREFIX-$ts.meta" ]; then
+        model=$(sed -n "s/^MODEL=//p" "$STATE_PREFIX-$ts.meta")
+      fi
+      changed=$(git --no-optional-locks -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')
+      printf '%-20s %-20s %-20s %-12s %-10s %-34s %-8s %s\n' "$repo" "$worker" "$role" "$turns" "$state" "$model" "$changed" \
+        "${ts:+$STATE_PREFIX-$ts.summary.md}"
+    done
+  done
+  [ "$any" -eq 1 ] || echo "no workers"
+}
+
+# ---------------------------------------------------------------- wait
+
+cmd_wait() {
+  local worker="${1:-}" repo=""
+  [ $# -gt 0 ] && shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --repo) need_val "$@"; repo="$2"; shift 2 ;;
+      *) usage_die "unknown argument: $1" ;;
+    esac
+  done
+  [ -n "$worker" ] || usage_die "missing <worker>"
+  valid_name "$worker" || die "invalid worker name: $worker"
+  resolve_repo_name "$repo"
+  set_paths "$REPO_NAME" "$worker"
+  # A concurrent spawn may not have created any state yet, so allow a short grace period.
+  local state waited=0
+  while :; do
+    state=$(worker_state)
+    case "$state" in
+      finished) break ;;
+      running) ;;
+      none)
+        [ "$waited" -lt 10 ] || die "no runs recorded for worker '$worker' in repo '$REPO_NAME'"
+        ;;
+      starting)
+        [ "$waited" -lt "$STARTUP_GRACE_SECONDS" ] || die "worker '$worker' never started"
+        ;;
+      dead) die "worker '$worker' is not running and recorded no exit code (crashed or killed)" ;;
+    esac
+    sleep 1; waited=$((waited + 1))
+  done
+  local ts code
+  ts=$(cat "$STATE_PREFIX.latest")
+  code=$(cat "$STATE_PREFIX.exit")
+  [ -f "$STATE_PREFIX-$ts.summary.md" ] && cat "$STATE_PREFIX-$ts.summary.md"
+  exit "$code"
+}
+
+# ---------------------------------------------------------------- send
+
+cmd_send() {
+  local worker="" message="" file="" use_tmux=0 repo_opt="" state ts turn task_copy meta self tj PREV_EXIT="" extension_source limits=
+  local -a extensions=()
+  [ $# -gt 0 ] && case "$1" in -*) ;; *) worker="$1"; shift ;; esac
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --message) need_val "$@"; message="$2"; shift ;;
+      --file) need_val "$@"; file="$2"; shift ;;
+      --repo) need_val "$@"; repo_opt="$2"; shift ;;
+      --limits) need_val "$@"; limits="$2"; shift ;;
+      --tmux) use_tmux=1 ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage_die "unknown argument: $1" ;;
+    esac
+    shift
+  done
+  [ -n "$worker" ] || usage_die "missing <name>"
+  valid_name "$worker" || die "invalid worker name: $worker"
+  if [ -n "$message" ] && [ -n "$file" ]; then usage_die "use --message or --file, not both"; fi
+  [ -n "$message" ] || [ -n "$file" ] || usage_die "missing --message or --file"
+  [ -z "$file" ] || [ -r "$file" ] || die "cannot read $file"
+  [ -z "$limits" ] || limits_or_die "$limits"
+  [ "$use_tmux" -eq 0 ] || require_cmd tmux
+  resolve_repo_name "$repo_opt"
+  set_paths "$REPO_NAME" "$worker"
+  TEAM_DIR=$(team_dir "$REPO_NAME" "$worker"); tj="$TEAM_DIR/teammate.json"
+  [ -f "$tj" ] || die "no teammate '$worker' in $REPO_NAME (spawned before teammates existed, or never spawned)"
+  rm -f "$tj.prev"
+  [ -d "$WT_DIR" ] || die "worktree missing: $WT_DIR"
+  state=$(worker_state)
+  case "$state" in running|starting) echo "$PROG: busy: a turn of '$worker' is still running; wait for it first" >&2; exit 65 ;; esac
+  [ -f "$STATE_PREFIX.exit" ] && PREV_EXIT=$(cat "$STATE_PREFIX.exit")
+
+  ROLE=$(jq -r .role "$tj"); model=$(jq -r .model "$tj"); thinking=$(jq -r '.thinking // ""' "$tj")
+  # Teammates spawned before limits existed get today's default.
+  [ -n "$limits" ] || limits=$(jq -r --arg d "${PI_PILOT_LIMITS:-$DEFAULT_LIMITS}" '.limits // $d' "$tj")
+  limits_or_die "$limits"
+  while IFS= read -r extension_source; do
+    [ -n "$extension_source" ] && extensions+=("$extension_source")
+  done < <(jq -r '.extensions[]? // empty' "$tj")
+  SESSION_ID=$(jq -r .session "$tj"); base=$(jq -r '.base | sub("@[0-9a-f]+$"; "")' "$tj")
+  load_role "$ROLE"
+  SYSTEM_FILE="$TEAM_DIR/system.md"
+
+  local kind
+  if [ "$ROLE_ACCESS" = read ]; then kind=research; else kind=change; fi
+  turn=$(( $(jq -r .turns "$tj") + 1 )); TURN="$turn"
+  ts=$(date +%Y%m%d-%H%M%S)
+  while [ -e "$STATE_PREFIX-$ts.meta" ]; do sleep 1; ts=$(date +%Y%m%d-%H%M%S); done
+  mkdir -p "$TASK_DIR" "$LOG_DIR"
+  task_copy="$TASK_DIR/$worker-$ts.md"
+  if [ -n "$file" ]; then cp "$file" "$task_copy"; else printf '%s\n' "$message" > "$task_copy"; fi || die "cannot write $task_copy"
+  base_sha=$(git -C "$WT_DIR" rev-parse HEAD) || die "cannot read HEAD of $WT_DIR"
+  task="${file:-<message>}"
+  cp "$tj" "$tj.prev" || die "cannot back up $tj"
+  jq --arg ts "$ts" '.turns += 1 | .turn_ts += [$ts]' "$tj" > "$tj.tmp" && mv "$tj.tmp" "$tj" || { rollback_send; die "cannot update $tj"; }
+  rm -f "$STATE_PREFIX.exit" "$STATE_PREFIX.pid"
+  meta="$STATE_PREFIX-$ts.meta"
+  write_meta "$meta" || { rollback_send; die "cannot write $meta"; }
+  echo "$ts" > "$STATE_PREFIX.latest"
+  self=$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")
+  launch_run "$meta" "$use_tmux" "$self" send
+}
+
+# ---------------------------------------------------------------- show
+
+cmd_show() {
+  local worker="" turn="" all=0 repo_opt="" tj n ts i=0
+  [ $# -gt 0 ] && case "$1" in -*) ;; *) worker="$1"; shift ;; esac
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --turn) need_val "$@"; turn="$2"; shift ;;
+      --all) all=1 ;;
+      --repo) need_val "$@"; repo_opt="$2"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage_die "unknown argument: $1" ;;
+    esac
+    shift
+  done
+  [ -n "$worker" ] || usage_die "missing <name>"
+  valid_name "$worker" || die "invalid worker name: $worker"
+  case "$turn" in ''|[1-9]|[1-9][0-9]|[1-9][0-9][0-9]) ;; *) usage_die "--turn must be a positive number" ;; esac
+  resolve_repo_name "$repo_opt"
+  set_paths "$REPO_NAME" "$worker"
+  tj="$(team_dir "$REPO_NAME" "$worker")/teammate.json"
+  if [ ! -f "$tj" ]; then
+    ts=$(cat "$STATE_PREFIX.latest" 2>/dev/null) || die "no teammate or worker '$worker' in $REPO_NAME"
+    cat "$STATE_PREFIX-$ts.summary.md" 2>/dev/null || die "no summary yet for '$worker'"
+    return 0
+  fi
+  n=$(jq -r '.turn_ts | length' "$tj")
+  if [ -n "$turn" ] && [ "$turn" -gt "$n" ]; then die "'$worker' has $n turn(s)"; fi
+  for ts in $(jq -r '.turn_ts[]' "$tj"); do
+    i=$((i + 1))
+    if [ "$all" -eq 1 ] || { [ -n "$turn" ] && [ "$i" -eq "$turn" ]; } || { [ -z "$turn" ] && [ "$i" -eq "$n" ]; }; then
+      [ "$all" -eq 0 ] || printf '===== turn %s (%s) =====\n' "$i" "$ts"
+      cat "$STATE_PREFIX-$ts.summary.md" 2>/dev/null || echo "(turn $i has no summary yet)"
+    fi
+  done
+}
+
+# ---------------------------------------------------------------- clean
+
+cmd_clean() {
+  local worker="${1:-}" repo="" force=0
+  [ $# -gt 0 ] && shift
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --repo) need_val "$@"; repo="$2"; shift 2 ;;
+      --force) force=1; shift ;;
+      *) usage_die "unknown argument: $1" ;;
+    esac
+  done
+  [ -n "$worker" ] || usage_die "missing <worker>"
+  valid_name "$worker" || die "invalid worker name: $worker"
+  require_cmd git
+  resolve_repo_name "$repo"
+  set_paths "$REPO_NAME" "$worker"
+  [ -d "$REPO_ROOT/.git" ] || die "repository not found at $REPO_ROOT"
+
+  if [ -d "$WT_DIR" ]; then
+    local wt_common
+    wt_common=$(git -C "$WT_DIR" rev-parse --path-format=absolute --git-common-dir 2>/dev/null)
+    [ "$wt_common" = "$REPO_ROOT/.git" ] || die "$WT_DIR does not belong to $REPO_ROOT (git common dir: ${wt_common:-none})"
+  fi
+
+  local has_branch=0
+  git -C "$REPO_ROOT" show-ref --verify --quiet "refs/heads/$BRANCH" && has_branch=1
+  [ -d "$WT_DIR" ] || [ "$has_branch" -eq 1 ] || die "worker '$worker' not found for repo '$REPO_NAME'"
+
+  local state
+  state=$(worker_state)
+  if [ "$state" = "running" ] || [ "$state" = "starting" ]; then
+    [ "$force" -eq 1 ] || die "worker '$worker' is $state (use --force to stop it)"
+    stop_worker
+  fi
+
+  if [ "$force" -eq 0 ]; then
+    if [ -d "$WT_DIR" ] && [ -n "$(git --no-optional-locks -C "$WT_DIR" status --porcelain 2>/dev/null)" ]; then
+      die "worktree has uncommitted changes: $WT_DIR (review/commit them, or use --force)"
+    fi
+    # Commits on the branch or on the worktree HEAD (even if detached) must be reachable
+    # from some local non-agent branch.
+    local tips="" wt_head="" others unmerged
+    [ "$has_branch" -eq 1 ] && tips="$BRANCH"
+    [ -d "$WT_DIR" ] && wt_head=$(git -C "$WT_DIR" rev-parse --verify --quiet HEAD 2>/dev/null)
+    [ -n "$wt_head" ] && tips="$tips $wt_head"
+    if [ -n "$tips" ]; then
+      others=$(git -C "$REPO_ROOT" for-each-ref --format='%(refname)' refs/heads 2>/dev/null | grep -vc '^refs/heads/agent/')
+      [ "$others" -gt 0 ] || die "no non-agent local branch to verify integration against (use --force to discard)"
+      # shellcheck disable=SC2086
+      unmerged=$(git -C "$REPO_ROOT" rev-list $tips --not --exclude='agent/*' --branches) \
+        || die "cannot verify integration of $BRANCH (git rev-list failed); refusing without --force"
+      unmerged=$(printf '%s' "$unmerged" | grep -c .)
+      [ "$unmerged" = "0" ] || die "$BRANCH has $unmerged commit(s) not integrated into any non-agent branch (use --force to discard)"
+    fi
+  fi
+
+  if tmux has-session -t "=$TMUX_SESSION" 2>/dev/null; then
+    tmux kill-session -t "=$TMUX_SESSION" 2>/dev/null
+  fi
+  if [ -d "$WT_DIR" ]; then
+    git -C "$REPO_ROOT" worktree remove --force "$WT_DIR" || die "git worktree remove failed for $WT_DIR"
+  fi
+  git -C "$REPO_ROOT" worktree prune
+  if [ "$has_branch" -eq 1 ]; then
+    git -C "$REPO_ROOT" branch -D "$BRANCH" >/dev/null || die "failed to delete branch $BRANCH"
+  fi
+  # Pi stores sessions per cwd; the JSONL in logs/ already keeps the events.
+  local session_dir
+  session_dir="${PI_CODING_AGENT_DIR:-$HOME/.pi/agent}/sessions/--$(printf '%s' "${WT_DIR#/}" | tr '/' '-')--"
+  [ -d "$session_dir" ] && rm -rf "$session_dir"
+  rm -f "$STATE_PREFIX.pid" "$STATE_PREFIX.exit" "$STATE_PREFIX.latest" "$(team_dir "$REPO_NAME" "$worker")/teammate.json.prev"
+  rmdir "$PI_PILOT_HOME/worktrees/$REPO_NAME" 2>/dev/null
+  rm -rf "$(team_dir "$REPO_NAME" "$worker")"
+  rm -rf "$PI_PILOT_HOME/tmp/$REPO_NAME/$worker"
+  info "cleaned worker '$worker' (worktree and $BRANCH removed; logs and tasks kept in $LOG_DIR, $TASK_DIR)"
+}
+
+# ---------------------------------------------------------------- prune
+
+cmd_prune() {
+  local repo="" days=30 dry_run=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --repo) need_val "$@"; repo="$2"; shift 2 ;;
+      --older-than) need_val "$@"; days="$2"; shift 2 ;;
+      --dry-run) dry_run=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage_die "unknown argument: $1" ;;
+    esac
+  done
+  case "$days" in
+    ''|*[!0-9]*) usage_die "--older-than must be a non-negative integer" ;;
+  esac
+
+  local tmp_repos tmp_files
+  tmp_repos=$(mktemp)
+  tmp_files=$(mktemp)
+
+  if [ -n "$repo" ]; then
+    valid_name "$repo" || die "invalid repo name: $repo"
+    printf '%s\n' "$repo" > "$tmp_repos"
+  else
+    {
+      local d
+      for d in "$PI_PILOT_HOME"/logs/* "$PI_PILOT_HOME"/tasks/* "$PI_PILOT_HOME"/drafts/*; do
+        [ -d "$d" ] || continue
+        basename "$d"
+      done
+    } | sort -u > "$tmp_repos"
+  fi
+
+  local count=0 total_bytes=0 r log_dir task_dir draft_dir
+  while IFS= read -r r; do
+    [ -n "$r" ] || continue
+    log_dir="$PI_PILOT_HOME/logs/$r"
+    task_dir="$PI_PILOT_HOME/tasks/$r"
+    draft_dir="$PI_PILOT_HOME/drafts/$r"
+
+    local workers=""
+    if [ -d "$PI_PILOT_HOME/worktrees/$r" ]; then
+      local w
+      for w in "$PI_PILOT_HOME/worktrees/$r"/*; do
+        [ -d "$w" ] || continue
+        workers="$workers$(basename "$w") "
+      done
+    fi
+
+    local dir f name dtype
+    for dir in "$log_dir" "$task_dir" "$draft_dir"; do
+      [ -d "$dir" ] || continue
+      dtype=$(basename "$(dirname "$dir")")
+      for f in "$dir"/*; do
+        [ -f "$f" ] || continue
+        name=$(basename "$f")
+        case "$name" in .*) continue ;; esac
+        is_protected "$name" "$dtype" "$workers" && continue
+        printf '%s\n' "$f" >> "$tmp_files"
+      done
+    done
+  done < "$tmp_repos"
+
+  local f sz
+  while IFS= read -r f; do
+    [ -n "$f" ] || continue
+    [ -n "$(find "$f" -mtime +"$days" -print 2>/dev/null)" ] || continue
+    sz=$(wc -c < "$f")
+    count=$((count + 1))
+    total_bytes=$((total_bytes + sz))
+    if [ "$dry_run" -eq 1 ]; then
+      echo "$f"
+    else
+      rm -f "$f"
+    fi
+  done < "$tmp_files"
+
+  if [ "$dry_run" -eq 0 ]; then
+    while IFS= read -r r; do
+      [ -n "$r" ] || continue
+      [ -d "$PI_PILOT_HOME/tasks/$r" ] && rmdir "$PI_PILOT_HOME/tasks/$r" 2>/dev/null
+      [ -d "$PI_PILOT_HOME/drafts/$r" ] && rmdir "$PI_PILOT_HOME/drafts/$r" 2>/dev/null
+    done < "$tmp_repos"
+  fi
+
+  if [ "$dry_run" -eq 1 ]; then
+    echo "$count files, $(human_size "$total_bytes") would be reclaimed"
+  else
+    echo "$count files, $(human_size "$total_bytes") reclaimed"
+  fi
+
+  rm -f "$tmp_repos" "$tmp_files"
+}
+
+# ---------------------------------------------------------------- usage
+
+cmd_usage() {
+  local repo_filter="" since="" provider_filter=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --repo) need_val "$@"; repo_filter="$2"; shift 2 ;;
+      --since) need_val "$@"; since="$2"; shift 2 ;;
+      --provider) need_val "$@"; provider_filter="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage_die "unknown argument: $1" ;;
+    esac
+  done
+  if [ -n "$since" ]; then
+    case "$since" in
+      [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;;
+      *) usage_die "--since must be YYYY-MM-DD" ;;
+    esac
+  fi
+
+  local root="$PI_PILOT_HOME/logs"
+  [ -d "$root" ] || { echo "no runs"; return 0; }
+
+  local repo_dir repo sum
+  {
+    for repo_dir in "$root"/*; do
+      [ -d "$repo_dir" ] || continue
+      repo=$(basename "$repo_dir")
+      [ -n "$repo_filter" ] && [ "$repo" != "$repo_filter" ] && continue
+      for sum in "$repo_dir"/*.summary.md; do
+        [ -f "$sum" ] || continue
+        printf '%s\t%s\n' "$repo" "$sum"
+      done
+    done
+  } | awk -F'\t' -v since="$since" -v provider="$provider_filter" '
+    function parse_date(ts) {
+      return substr(ts, 1, 4) "-" substr(ts, 5, 2) "-" substr(ts, 7, 2)
+    }
+    function parse_month(ts) {
+      return substr(ts, 1, 4) "-" substr(ts, 5, 2)
+    }
+    function trim(s) {
+      gsub(/^[[:space:]]+|[[:space:]]+$/, "", s)
+      return s
+    }
+    function parse_model(line) {
+      sub(/^- Model: /, "", line)
+      sub(/[[:space:]]+\(thinking[^)]*\)/, "", line)
+      return trim(line)
+    }
+    function parse_exit(line) {
+      sub(/^- Exit code: /, "", line)
+      return line + 0
+    }
+    function parse_tokens(line, arr) {
+      sub(/^- Tokens: in /, "", line)
+      split(line, arr, ", out ")
+      return 0
+    }
+    function parse_cost(line) {
+      sub(/^- Cost \(USD\): /, "", line)
+      return line + 0
+    }
+    function sort_keys(src, dst,    n, i, j, key) {
+      n = 0
+      for (key in src) dst[++n] = key
+      for (i = 2; i <= n; i++) {
+        key = dst[i]
+        j = i - 1
+        while (j > 0 && dst[j] > key) {
+          dst[j + 1] = dst[j]
+          j--
+        }
+        dst[j + 1] = key
+      }
+      return n
+    }
+    function sort_numeric(src, dst,    n, i, j, key) {
+      n = 0
+      for (key in src) dst[++n] = key + 0
+      for (i = 2; i <= n; i++) {
+        key = dst[i]
+        j = i - 1
+        while (j > 0 && dst[j] > key) {
+          dst[j + 1] = dst[j]
+          j--
+        }
+        dst[j + 1] = key
+      }
+      return n
+    }
+    BEGIN { n = 0 }
+    {
+      repo = $1
+      path = $2
+      fn = path
+      sub(".*/", "", fn)
+      if (fn !~ /-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]\.summary\.md$/) next
+      if (match(fn, /[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]-[0-9][0-9][0-9][0-9][0-9][0-9]\.summary\.md$/)) {
+        ts = substr(fn, RSTART, 15)
+      } else next
+      run_date = parse_date(ts)
+      if (since != "" && run_date < since) next
+      month = parse_month(ts)
+      model = "?"
+      code = 0
+      in_tok = 0
+      out_tok = 0
+      cost = 0
+      while ((getline line < path) > 0) {
+        if (line ~ /^- Model: /) model = parse_model(line)
+        else if (line ~ /^- Exit code: /) code = parse_exit(line)
+        else if (line ~ /^- Tokens: in /) {
+          parse_tokens(line, toks)
+          in_tok = toks[1] + 0
+          out_tok = toks[2] + 0
+        }
+        else if (line ~ /^- Cost \(USD\): /) cost = parse_cost(line)
+      }
+      close(path)
+      if (provider != "" && substr(model, 1, length(provider)+1) != provider "/") next
+      n++
+      r_runs[repo]++; r_in[repo] += in_tok; r_out[repo] += out_tok; r_cost[repo] += cost
+      m_runs[model]++; m_in[model] += in_tok; m_out[model] += out_tok; m_cost[model] += cost
+      mo_runs[month]++; mo_in[month] += in_tok; mo_out[month] += out_tok; mo_cost[month] += cost
+      t_runs++; t_in += in_tok; t_out += out_tok; t_cost += cost
+      if (code != 0) f_code[code]++
+    }
+    END {
+      if (n == 0) { print "no runs"; exit 0 }
+      width = 5
+      for (k in r_runs) if (length(k) > width) width = length(k)
+      for (k in m_runs) if (length(k) > width) width = length(k)
+      for (k in mo_runs) if (length(k) > width) width = length(k)
+      if (width < 20) width = 20
+      fmt_hdr = "%-" width "s %6s %10s %10s %12s\n"
+      fmt_row = "%-" width "s %6d %10d %10d %12.4f\n"
+
+      printf fmt_hdr, "repo", "runs", "in", "out", "cost"
+      nr = sort_keys(r_runs, keys)
+      for (i = 1; i <= nr; i++) {
+        k = keys[i]
+        printf fmt_row, k, r_runs[k], r_in[k], r_out[k], r_cost[k]
+      }
+      printf fmt_row, "total", t_runs, t_in, t_out, t_cost
+
+      print ""
+      printf fmt_hdr, "model", "runs", "in", "out", "cost"
+      nr = sort_keys(m_runs, keys)
+      for (i = 1; i <= nr; i++) {
+        k = keys[i]
+        printf fmt_row, k, m_runs[k], m_in[k], m_out[k], m_cost[k]
+      }
+
+      print ""
+      printf fmt_hdr, "month", "runs", "in", "out", "cost"
+      nr = sort_keys(mo_runs, keys)
+      for (i = 1; i <= nr; i++) {
+        k = keys[i]
+        printf fmt_row, k, mo_runs[k], mo_in[k], mo_out[k], mo_cost[k]
+      }
+
+      print ""
+      print "failures:"
+      nr = sort_numeric(f_code, keys)
+      for (i = 1; i <= nr; i++) {
+        k = keys[i]
+        printf "exit %d: %d\n", k, f_code[k]
+      }
+    }
+  '
+  if load_models_lib 2>/dev/null; then
+    local rule prov spec bs spent amount pct reset start est any=0
+    while read -r rule prov spec; do
+      [ "$rule" = budget ] || continue
+      [ "$spec" = none ] && continue
+      [ -n "$provider_filter" ] && [ "$prov" != "$provider_filter" ] && continue
+      bs=$(budget_status "$prov" 2>/dev/null)
+      [ "$bs" = none ] && continue
+      if [ "$any" -eq 0 ]; then echo; echo "budget:"; any=1; fi
+      read -r spent amount pct reset start < <(echo "$bs")
+      if [ "$amount" = go ]; then
+        printf '%s  go-usage  %s  (binding: %s %s%%, resets %s)\n' "$prov" "$(go_usage_line)" "$start" "$pct" "$reset"
+        continue
+      fi
+      read -r _ est < <(provider_spend "$prov" "$start")
+      printf '%s  %s/%s USD  %s%%  period %s..%s  (%s estimated)\n' "$prov" "$spent" "$amount" "$pct" "$start" "$reset" "$est"
+    done < <(_policy_rules 2>/dev/null)
+  fi
+}
+
+# ---------------------------------------------------------------- version / self-update / hook
+
+PI_PILOT_UPDATE_INTERVAL="${PI_PILOT_UPDATE_INTERVAL:-86400}"
+PI_PILOT_FETCH_TIMEOUT="${PI_PILOT_FETCH_TIMEOUT:-15}"
+STATE_DIR="$PI_PILOT_HOME/state"
+NOTICE_INTERVAL=86400
+
+load_models_lib() {
+  [ -n "${MODELS_LIB_LOADED:-}" ] && return 0
+  local repo; repo=$(asset_dir) || die "cannot locate the pi-pilot clone (needed for lib/pi-pilot-models.sh)"
+  [ -f "$repo/lib/pi-pilot-models.sh" ] || die "missing $repo/lib/pi-pilot-models.sh; reinstall or update pi-pilot"
+  . "$repo/lib/pi-pilot-models.sh"; MODELS_LIB_LOADED=1
+}
+
+load_ratings_lib() {
+  [ -n "${RATINGS_LIB_LOADED:-}" ] && return 0
+  load_models_lib
+  local repo; repo=$(asset_dir) || die "cannot locate the pi-pilot clone (needed for lib/pi-pilot-ratings.sh)"
+  [ -f "$repo/lib/pi-pilot-ratings.sh" ] || die "missing $repo/lib/pi-pilot-ratings.sh; reinstall or update pi-pilot"
+  . "$repo/lib/pi-pilot-ratings.sh"; RATINGS_LIB_LOADED=1
+}
+
+load_compare_lib() {
+  [ -n "${COMPARE_LIB_LOADED:-}" ] && return 0
+  load_ratings_lib
+  local repo; repo=$(asset_dir) || die "cannot locate the pi-pilot clone (needed for lib/pi-pilot-compare.sh)"
+  [ -f "$repo/lib/pi-pilot-compare.sh" ] || die "missing $repo/lib/pi-pilot-compare.sh; reinstall or update pi-pilot"
+  . "$repo/lib/pi-pilot-compare.sh"; COMPARE_LIB_LOADED=1
+}
+
+# Path of this script with every symlink resolved (no `readlink -f` on macOS bash 3.2).
+self_path() {
+  local p="$0" d l n=0
+  case "$p" in */*) ;; *) p=$(command -v "$p") || return 1 ;; esac
+  while [ -L "$p" ] && [ "$n" -lt 40 ]; do
+    d=$(cd "$(dirname "$p")" && pwd -P) || return 1
+    l=$(readlink "$p") || return 1
+    case "$l" in /*) p="$l" ;; *) p="$d/$l" ;; esac
+    n=$((n + 1))
+  done
+  d=$(cd "$(dirname "$p")" && pwd -P) || return 1
+  printf '%s/%s\n' "$d" "$(basename "$p")"
+}
+
+install_env_get() { # key; echoes its value from install.env (written by install.sh)
+  local f="$PI_PILOT_HOME/install.env"
+  [ -f "$f" ] || return 0
+  sed -n "s/^$1=//p" "$f" | head -n 1
+}
+
+# The pi-pilot clone this launcher belongs to.
+pw_repo_dir() {
+  local d
+  if [ -n "${PI_PILOT_REPO_DIR:-}" ]; then
+    d="$PI_PILOT_REPO_DIR"
+  else
+    d=$(install_env_get REPO_DIR)
+    if [ -z "$d" ] || [ ! -f "$d/VERSION" ]; then
+      d=$(self_path) || return 1
+      d=$(dirname "$(dirname "$d")")
+    fi
+  fi
+  [ -f "$d/VERSION" ] || return 1
+  printf '%s\n' "$d"
+}
+
+# The clone whose bundled files (lib/, roles/) match the running script:
+# PI_PILOT_REPO_DIR if set, else the launcher's own clone, else the installed
+# clone. A launcher run from a checkout must not load an older installed
+# library or roles.
+asset_dir() {
+  local d
+  [ -n "${PI_PILOT_REPO_DIR:-}" ] && { pw_repo_dir; return; }
+  if d=$(self_path) && d=$(dirname "$(dirname "$d")") && [ -f "$d/VERSION" ]; then
+    printf '%s\n' "$d"; return 0
+  fi
+  pw_repo_dir
+}
+
+read_version() { tr -d ' \n' < "$1/VERSION"; } # repo
+
+cmd_version() {
+  local repo v sha
+  repo=$(pw_repo_dir) || die "cannot locate the pi-pilot clone (set PI_PILOT_REPO_DIR or re-run install.sh from it)"
+  v=$(read_version "$repo")
+  sha=$(git -C "$repo" rev-parse --short HEAD 2>/dev/null) || sha=""
+  if [ -n "$sha" ]; then echo "pi-pilot $v ($sha)"; else echo "pi-pilot $v"; fi
+  if [ -s "$STATE_DIR/update-status" ]; then cat "$STATE_DIR/update-status"; fi
+  return 0
+}
+
+latest_tag() { # repo; highest vX.Y.Z tag
+  git -C "$1" tag -l 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1
+}
+
+with_timeout() { # seconds cmd...; SIGALRM survives exec
+  local s="$1"; shift
+  perl -e 'alarm shift; exec @ARGV' "$s" "$@"
+}
+
+fetch_tags() { # repo
+  GIT_TERMINAL_PROMPT=0 GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes -o ConnectTimeout=5}" \
+    with_timeout "$PI_PILOT_FETCH_TIMEOUT" git -C "$1" fetch --tags --quiet origin >/dev/null 2>&1
+}
+
+# A clone is pinned when HEAD is detached exactly at a release tag. There is no other state, so
+# releases without `pin` respect it too. Echoes the tag; returns 1 when not pinned.
+pinned_tag() { # repo
+  local t
+  if git -C "$1" symbolic-ref -q HEAD >/dev/null 2>&1; then return 1; fi
+  t=$(git -C "$1" tag -l 'v*' --points-at HEAD --sort=-v:refname 2>/dev/null \
+    | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1)
+  [ -n "$t" ] || return 1
+  printf '%s\n' "$t"
+}
+
+tracked_changes() { # repo; true when tracked files have uncommitted changes
+  [ -n "$(git -C "$1" status --porcelain --untracked-files=no)" ]
+}
+
+UPDATE_AUTO=0
+# Reports why an update was not applied. Manual runs exit 65. Under --auto: exit status 0,
+# a `dev` branch is skipped silently, and each reason is shown at most once per NOTICE_INTERVAL.
+update_refuse() { # reason-key message
+  local key="$1" msg="$2" last_key="" last_ts=0 now
+  if [ "$UPDATE_AUTO" -eq 0 ]; then echo "$PROG: $msg" >&2; exit 65; fi
+  [ "$key" != branch-dev ] || return 0
+  now=$(date +%s)
+  if [ -f "$STATE_DIR/update-notice" ]; then read -r last_key last_ts < "$STATE_DIR/update-notice"; fi
+  case "$last_ts" in ''|*[!0-9]*) last_ts=0 ;; esac
+  if [ "$last_key" = "$key" ] && [ $((now - last_ts)) -lt "$NOTICE_INTERVAL" ]; then return 0; fi
+  printf '%s %s\n' "$key" "$now" > "$STATE_DIR/update-notice" 2>/dev/null
+  echo "pi-pilot: $msg"
+}
+
+pending_update() { # tag reason; recorded for `pi-pilot version`
+  echo "update available: $1 (not applied: $2)" > "$STATE_DIR/update-status" 2>/dev/null
+}
+
+daily_notice() { # key message [interval_seconds]
+  local f="$STATE_DIR/notice-$1" now last=0 interval="${3:-$NOTICE_INTERVAL}"
+  now=$(date +%s)
+  if [ -f "$f" ]; then read -r last < "$f"; fi
+  case "$last" in ''|*[!0-9]*) last=0 ;; esac
+  [ $((now - last)) -ge "$interval" ] || return 0
+  mkdir -p "$STATE_DIR" 2>/dev/null && echo "$now" > "$f" 2>/dev/null
+  echo "pi-pilot: $2"
+}
+
+_go_resets_human() { # ISO timestamp -> "YYYY-MM-DD HH:MM UTC"
+  local out
+  out=$(printf '%s' "$1" | sed -n 's/^\([0-9]\{4\}-[0-9]\{2\}-[0-9]\{2\}\)T\([0-9]\{2\}:[0-9]\{2\}\):[0-9]\{2\}\(\.[0-9]*\)*Z$/\1 \2 UTC/p')
+  printf '%s' "${out:-$1}"
+}
+
+_model_notices() {
+  load_models_lib 2>/dev/null || return 0
+  local PI_PILOT_CATALOG_NO_REBUILD=1
+  local n="" notices="" rule prov spec bs spent amount pct reset start reason win winpct winreset
+  while read -r rule prov spec; do
+    [ "$rule" = budget ] || continue
+    [ "$spec" = none ] && continue
+    if [ "$spec" = go-usage ]; then
+      while read -r win winpct winreset; do
+        case "$winpct" in ''|*[!0-9]*) continue ;; esac
+        [ "$winpct" -ge 80 ] || continue
+        n=$(daily_notice "budget-$prov-$win-$(printf '%s' "$winreset" | tr ':' '-')" "$prov $win window at $winpct% (resets $(_go_resets_human "$winreset"))")
+        [ -n "$n" ] && notices="${notices:+$notices
+}$n"
+      done < <(go_usage_windows 2>/dev/null)
+      continue
+    fi
+    bs=$(budget_status "$prov" 2>/dev/null)
+    [ "$bs" = none ] && continue
+    read -r spent amount pct reset start < <(echo "$bs")
+    [ "$pct" -ge 80 ] || continue
+    n=$(daily_notice "budget-$prov" "$prov at $pct% of its $amount USD budget (resets $reset)")
+    [ -n "$n" ] && notices="${notices:+$notices
+}$n"
+  done < <(_policy_rules)
+  if [ -f "$STATE_DIR/providers.json" ]; then
+    for prov in $(jq -r 'keys[]' "$STATE_DIR/providers.json" 2>/dev/null); do
+      if provider_exhausted "$prov" >/dev/null 2>&1; then
+        reason=$(provider_exhausted "$prov" 2>/dev/null)
+        n=$(daily_notice "exhausted-$prov" "$prov is exhausted ($reason); new teammates fail over automatically")
+        [ -n "$n" ] && notices="${notices:+$notices
+}$n"
+      fi
+    done
+  fi
+  local runs_since
+  runs_since=$(date -d "30 days ago" +%Y-%m-%d 2>/dev/null || date -v-30d +%Y-%m-%d 2>/dev/null)
+  for prov in $(catalog_rows 2>/dev/null | awk -F'\t' '$3=="ready" && $4!="yes" {print $1}' | sort -u); do
+    _policy_budget_spec "$prov" >/dev/null 2>&1 && continue
+    if provider_spend "$prov" "$runs_since" 2>/dev/null | awk '{exit ($1+0 > 0 || $2+0 > 0) ? 0 : 1}'; then
+      n=$(daily_notice "nobudget-$prov" "$prov has no budget; ask Claude to configure its limits (pi-pilot models set budget …)" $((NOTICE_INTERVAL * 7)))
+      [ -n "$n" ] && notices="${notices:+$notices
+}$n"
+    fi
+  done
+  printf '%s' "$notices"
+}
+
+# Runs after the clone's files changed. Returns 1 when the post-update step failed.
+finish_update() { # repo old-version new-ref
+  local repo="$1" old="$2" ref="$3"
+  if [ "$(install_env_get MODE)" = copy ] && ! "$repo/install.sh" --copy --skip-auth --skip-path >/dev/null 2>&1; then
+    update_refuse reinstall "updated $repo to $ref but '$repo/install.sh --copy' failed; re-run it"
+  fi
+  if [ -x "$repo/scripts/post-update" ]; then
+    PI_PILOT_FROM_VERSION="$old" PI_PILOT_REPO_DIR="$repo" \
+      "$repo/scripts/post-update" >/dev/null 2>&1 || return 1
+  fi
+  return 0
+}
+
+post_update_failed() { # repo old-version
+  echo "pi-pilot: post-update step failed; run 'PI_PILOT_FROM_VERSION=$2 $1/scripts/post-update' by hand"
+}
+
+require_clone() { # sets CLONE to the pi-pilot clone or exits 65
+  CLONE=$(pw_repo_dir) || die "cannot locate the pi-pilot clone; re-run install.sh from it"
+  git -C "$CLONE" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    || die "$CLONE is not a git clone; reinstall from a clone to change versions"
+  mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+}
+
+cmd_pin() { # [X.Y.Z|vX.Y.Z]
+  local repo version tag old branch current
+  UPDATE_AUTO=0
+  [ $# -le 1 ] || usage_die "pin takes at most one version"
+  case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+  version="${1-}"; version="${version#v}"
+  if [ $# -eq 1 ] && ! printf '%s\n' "$version" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
+    usage_die "invalid version: $1 (expected X.Y.Z)"
+  fi
+  require_clone; repo="$CLONE"
+  [ -n "$version" ] || version=$(read_version "$repo")
+  tag="v$version"
+  current=$(pinned_tag "$repo") || current=""
+  if [ "$current" = "$tag" ]; then echo "pi-pilot: already pinned to $tag"; return 0; fi
+  branch=$(git -C "$repo" symbolic-ref --short -q HEAD) || branch=""
+  if [ -z "$current" ] && [ "$branch" != main ]; then
+    die "not pinned: $repo is on ${branch:-a detached HEAD}; run 'git -C $repo switch main' first"
+  fi
+  if tracked_changes "$repo"; then die "not pinned: $repo has local changes; commit or stash them first"; fi
+  if ! git -C "$repo" rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+    fetch_tags "$repo" || die "cannot reach origin of $repo; check 'git -C $repo fetch'"
+    git -C "$repo" rev-parse -q --verify "refs/tags/$tag" >/dev/null || die "no release $tag"
+  fi
+  git -C "$repo" cat-file -e "$tag:bin/pi-pilot" 2>/dev/null || die "$tag has no pi-pilot launcher; pin a later release"
+  old=$(read_version "$repo")
+  git -C "$repo" checkout --quiet --detach "$tag" 2>/dev/null || die "could not check out $tag in $repo"
+  rm -f "$STATE_DIR/update-status" "$STATE_DIR/update-notice"
+  echo "pi-pilot: pinned to $tag"
+  if ! grep -q '^cmd_unpin()' "$repo/bin/pi-pilot"; then
+    echo "pi-pilot: $tag has no 'unpin' command; to go back run 'git -C $repo switch main'"
+  fi
+  if ! finish_update "$repo" "$old" "$tag"; then post_update_failed "$repo" "$old"; exit 65; fi
+}
+
+cmd_unpin() {
+  local repo pinned old latest problem="" post_ok=1
+  UPDATE_AUTO=0
+  case "${1:-}" in -h|--help) usage; exit 0 ;; esac
+  [ $# -eq 0 ] || usage_die "unpin takes no arguments"
+  require_clone; repo="$CLONE"
+  pinned=$(pinned_tag "$repo") || { echo "pi-pilot: not pinned"; return 0; }
+  if tracked_changes "$repo"; then die "not unpinned: $repo has local changes; commit or stash them first"; fi
+  old=$(read_version "$repo")
+  git -C "$repo" switch --quiet main 2>/dev/null || die "could not switch $repo to main"
+  if fetch_tags "$repo"; then
+    latest=$(latest_tag "$repo")
+    if [ -n "$latest" ] && ! git -C "$repo" merge-base --is-ancestor "$latest" HEAD 2>/dev/null \
+      && ! git -C "$repo" merge --ff-only --quiet "$latest" >/dev/null 2>&1; then
+      problem="main in $repo cannot fast-forward to $latest; reconcile manually"
+    fi
+  else
+    problem="cannot reach origin of $repo, so newer releases were not applied; run '$PROG update' later"
+  fi
+  finish_update "$repo" "$old" main || post_ok=0
+  rm -f "$STATE_DIR/update-status" "$STATE_DIR/update-notice"
+  echo "pi-pilot: unpinned from $pinned; now on $(read_version "$repo")"
+  if [ "$post_ok" -eq 0 ]; then post_update_failed "$repo" "$old"; exit 65; fi
+  [ -z "$problem" ] || die "$problem"
+}
+
+cmd_self_update() {
+  local check=0 repo tag old new branch post_ok pinned
+  UPDATE_AUTO=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --auto) UPDATE_AUTO=1 ;;
+      --check) check=1 ;;
+      -h|--help) usage; exit 0 ;;
+      *) usage_die "unknown argument: $1" ;;
+    esac
+    shift
+  done
+  if [ "$UPDATE_AUTO" -eq 1 ]; then
+    [ "${PI_PILOT_AUTO_UPDATE:-1}" != 0 ] || return 0
+    if repo=$(pw_repo_dir) && pinned_tag "$repo" >/dev/null; then return 0; fi
+    mkdir -p "$STATE_DIR" 2>/dev/null || return 0
+    if [ "$PI_PILOT_UPDATE_INTERVAL" -gt 0 ] && [ -f "$STATE_DIR/update-check" ] \
+      && [ "$(file_age "$STATE_DIR/update-check")" -lt "$PI_PILOT_UPDATE_INTERVAL" ]; then
+      return 0
+    fi
+    touch "$STATE_DIR/update-check" 2>/dev/null
+  else
+    mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+  fi
+
+  repo=$(pw_repo_dir) || { update_refuse no-clone "cannot locate the pi-pilot clone; re-run install.sh from it"; return 0; }
+  git -C "$repo" rev-parse --is-inside-work-tree >/dev/null 2>&1 \
+    || { update_refuse no-git "$repo is not a git clone; reinstall from a clone to receive updates"; return 0; }
+  if ! fetch_tags "$repo"; then
+    update_refuse fetch "cannot reach origin of $repo; check 'git -C $repo fetch' (SSH key, credentials, network)"
+    return 0
+  fi
+
+  tag=$(latest_tag "$repo")
+  if [ -z "$tag" ] || git -C "$repo" merge-base --is-ancestor "$tag" HEAD 2>/dev/null; then
+    rm -f "$STATE_DIR/update-status"
+    [ "$UPDATE_AUTO" -eq 1 ] || echo "pi-pilot is up to date ($(read_version "$repo"))"
+    return 0
+  fi
+  pinned=$(pinned_tag "$repo") || pinned=""
+  if [ "$check" -eq 1 ]; then
+    if [ -n "$pinned" ]; then echo "update available: $tag (pinned to $pinned; run '$PROG unpin')"; else echo "update available: $tag (run '$PROG update')"; fi
+    return 0
+  fi
+  if [ -n "$pinned" ]; then update_refuse pinned "pinned to $pinned; run '$PROG unpin' to update to $tag"; return 0; fi
+
+  branch=$(git -C "$repo" symbolic-ref --short -q HEAD) || branch=""
+  if [ "$branch" != main ]; then
+    pending_update "$tag" "clone is on ${branch:-a detached HEAD}"
+    update_refuse "branch-${branch:-detached}" "update $tag not applied: $repo is on ${branch:-a detached HEAD}; run 'git -C $repo switch main' to receive updates"
+    return 0
+  fi
+  if tracked_changes "$repo"; then
+    pending_update "$tag" "local changes in $repo"
+    update_refuse dirty "update $tag not applied: $repo has local changes; commit or stash them, then run '$PROG update'"
+    return 0
+  fi
+  if ! git -C "$repo" merge-base --is-ancestor HEAD "$tag"; then
+    pending_update "$tag" "main diverged"
+    update_refuse diverged "update $tag not applied: main in $repo has commits not in $tag; reconcile manually"
+    return 0
+  fi
+
+  old=$(read_version "$repo")
+  if ! git -C "$repo" merge --ff-only --quiet "$tag" >/dev/null 2>&1; then
+    pending_update "$tag" "fast-forward failed"
+    update_refuse merge "fast-forward of $repo to $tag failed; run 'git -C $repo merge --ff-only $tag'"
+    return 0
+  fi
+  post_ok=1
+  finish_update "$repo" "$old" "$tag" || post_ok=0
+  new=$(read_version "$repo")
+  rm -f "$STATE_DIR/update-status" "$STATE_DIR/update-notice"
+  echo "pi-pilot: updated $old → $new"
+  if [ "$post_ok" -eq 0 ]; then
+    post_update_failed "$repo" "$old"
+    [ "$UPDATE_AUTO" -eq 1 ] || exit 65
+  fi
+}
+
+DELEGATE_REMINDER='is installed. Default: delegate broad reading, research, inventories, and file edits in this repository to Pi workers. Load the `pi-pilot` skill before exploring or editing.'
+
+local_notes() {
+  local notes_file="$PI_PILOT_HOME/notes.md" content size
+  [ -f "$notes_file" ] || return 0
+  content=$(head -c 4000 "$notes_file" 2>/dev/null) || content=""
+  [ -n "$content" ] || return 0
+  size=$(wc -c < "$notes_file" 2>/dev/null) || size=0
+  if [ "$size" -gt 4000 ]; then
+    printf 'pi-pilot local notes (%s):\n%s\n(truncated: %s is longer than 4000 bytes)' "$notes_file" "$content" "$notes_file"
+  else
+    printf 'pi-pilot local notes (%s):\n%s' "$notes_file" "$content"
+  fi
+}
+
+cmd_hook() {
+  local event="${1:-}" input="" cwd="" outcome="" ctx="" repo v=""
+  [ "$event" = session-start ] || { echo "$PROG: unknown hook: ${event:-<none>}" >&2; return 0; }
+  if [ ! -t 0 ]; then input=$(cat 2>/dev/null) || input=""; fi
+  cwd=$(printf '%s' "$input" | jq -r '.cwd // empty' 2>/dev/null) || cwd=""
+  [ -n "$cwd" ] && [ -d "$cwd" ] || cwd="$PWD"
+  outcome=$("$0" self-update --auto 2>/dev/null) || outcome=""
+  local notices
+  notices=$(_model_notices 2>/dev/null)
+  if [ -n "$notices" ]; then
+    outcome="${outcome:+$outcome
+}$notices"
+  fi
+  if git -C "$cwd" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if repo=$(pw_repo_dir); then v="v$(read_version "$repo") "; fi
+    ctx="pi-pilot ${v}$DELEGATE_REMINDER"
+  fi
+  if [ -n "$outcome" ]; then
+    if [ -n "$ctx" ]; then ctx="$ctx
+$outcome"; else ctx="$outcome"; fi
+  fi
+  local notes
+  notes=$(local_notes)
+  if [ -n "$notes" ]; then
+    ctx="${ctx:+$ctx
+}$notes"
+  fi
+  [ -n "$ctx" ] || return 0
+  jq -n --arg c "$ctx" '{hookSpecificOutput: {hookEventName: "SessionStart", additionalContext: $c}}' 2>/dev/null
+  return 0
+}
+
+# ---------------------------------------------------------------- main
+
+# Inside a worker, PI_PILOT_LIVE_HOME names the user's live state directory; never act on it.
+refuse_live_home() {
+  [ -n "${PI_PILOT_LIVE_HOME:-}" ] || return 0
+  local live cur
+  live=$(cd "$PI_PILOT_LIVE_HOME" 2>/dev/null && pwd -P) || return 0
+  cur=$(cd "$PI_PILOT_HOME" 2>/dev/null && pwd -P) || return 0
+  [ "$live" != "$cur" ] || die "refusing to use the live state directory ($live) from inside a worker"
+}
+
+sub="${1:-}"
+[ $# -gt 0 ] && shift
+refuse_live_home
+case "$sub" in
+  spawn) cmd_spawn "$@" ;;
+  send) cmd_send "$@" ;;
+  show) cmd_show "$@" ;;
+  status) cmd_status "$@" ;;
+  wait) cmd_wait "$@" ;;
+  clean) cmd_clean "$@" ;;
+  prune) cmd_prune "$@" ;;
+  usage) cmd_usage "$@" ;;
+  models) load_ratings_lib; models_main "$@"; exit $? ;;
+  compare) load_compare_lib; cmd_compare "$@"; exit $? ;;
+  verdict) load_ratings_lib; verdict_main "$@"; exit $? ;;
+  version|--version|-v) cmd_version "$@" ;;
+  update|self-update) cmd_self_update "$@" ;;
+  pin) cmd_pin "$@" ;;
+  unpin) cmd_unpin "$@" ;;
+  hook) cmd_hook "$@"; exit 0 ;;
+  _run) cmd_run "$@" ;;
+  _run_tmux) cmd_run_tmux "$@" ;;
+  _home) echo "$PI_PILOT_HOME" ;;
+  -h|--help|help|'') usage ;;
+  *) usage_die "unknown command: $sub" ;;
+esac
