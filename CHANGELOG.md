@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.10.0](https://github.com/DiegoT4l/pi-pilot/compare/v0.9.0...v0.10.0) (2026-12-16)
+
+
+### Features
+
+* **install:** add a one-line installer ([7014855](https://github.com/DiegoT4l/pi-pilot/commit/7014855667b0e279abe40046bf8033ecb22f06ee))
+* **install:** add a one-line installer ([cc4ac0b](https://github.com/DiegoT4l/pi-pilot/commit/cc4ac0b1ee22a37c5cbf2a08ca68ecc90960c7bc))
+* one-line installer and security policy ([a6b4ed2](https://github.com/DiegoT4l/pi-pilot/commit/a6b4ed21f3afca398a6380d719b7c1c847ef6bbb))
+
 ## 0.9.0 (2026-12-16)
 
 First public release.
