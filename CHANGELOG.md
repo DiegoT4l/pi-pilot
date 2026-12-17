@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.11.0](https://github.com/t4l-corps/pi-pilot/compare/v0.10.0...v0.11.0) (2026-12-17)
+
+
+### Features
+
+* **models:** use the accounts connected in Pi instead of expecting OpenCode Go ([08df1cf](https://github.com/t4l-corps/pi-pilot/commit/08df1cf2d80eb192f561e29ec6bafa8e84bcf915))
+
+
+### Bug Fixes
+
+* **install:** move install URLs to t4l-corps and attach get.sh to releases ([f190487](https://github.com/t4l-corps/pi-pilot/commit/f19048762e1136f1da7a373456addcd6bccda9f7))
+* **install:** point install and update URLs at the t4l-corps organization ([1af157f](https://github.com/t4l-corps/pi-pilot/commit/1af157fb3a36253fbbc36d4db1524c97b21dc4a3))
+
 ## [0.10.0](https://github.com/DiegoT4l/pi-pilot/compare/v0.9.0...v0.10.0) (2026-12-16)
 
 
