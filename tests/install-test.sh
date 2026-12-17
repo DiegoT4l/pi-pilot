@@ -103,6 +103,20 @@ inst --skip-auth
 check "--skip-auth leaves key" literal "$(jq -r '.["opencode-go"].key' "$H/.pi/agent/auth.json")"
 check "no plaintext key backup" 0 "$(find "$H" -name 'auth.json.bak*' | wc -l | tr -d ' ')"
 
+echo "== accounts other than OpenCode Go"
+new_home
+echo '{"anthropic":{"type":"oauth"}}' > "$H/.pi/agent/auth.json"
+NOKEY="$WORK/nokey"; mkdir -p "$NOKEY"
+printf '#!/bin/sh\nexit 44\n' > "$NOKEY/security"; cp "$REPO_DIR/tests/fake-pi" "$NOKEY/pi"; chmod +x "$NOKEY/security" "$NOKEY/pi"
+echo 'anthropic claude-sonnet-5-5 1M 64K yes no' > "$NOKEY/models.txt"
+( cd "$H" && HOME="$H" SHELL=/bin/zsh PATH="$NOKEY:$BASE_PATH" "$REPO_DIR/install.sh" ) >"$WORK/last.log" 2>&1
+check "auth.json untouched without a Keychain item" '{"anthropic":{"type":"oauth"}}' "$(jq -c . "$H/.pi/agent/auth.json")"
+check "connected providers reported" yes "$(grep -q 'connected in Pi: anthropic' "$WORK/last.log" && echo yes || echo no)"
+check "OpenCode Go not mentioned" no "$(grep -qi 'opencode' "$WORK/last.log" && echo yes || echo no)"
+: > "$NOKEY/models.txt"
+( cd "$H" && HOME="$H" SHELL=/bin/zsh PATH="$NOKEY:$BASE_PATH" "$REPO_DIR/install.sh" ) >"$WORK/last.log" 2>&1
+check "no account: any provider is suggested" yes "$(grep -q 'connect any account with: pi auth login <provider>' "$WORK/last.log" && echo yes || echo no)"
+
 echo "== uninstall"
 inst --uninstall
 check "launcher removed" no "$([ -e "$H/.local/bin/pi-pilot" ] && echo yes || echo no)"

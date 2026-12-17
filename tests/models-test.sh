@@ -613,6 +613,100 @@ check "always: local first" "ollama/llama4" "$(firstof normal)"
 runlib models_main set failover normal opencode-go local >/dev/null
 check "explicit failover keeps user order" "opencode-go/kimi-k2.7-code" "$(firstof normal)"
 rm -f "$PI_PILOT_HOME/models.conf"; rm -rf "$STATE_DIR"; mkdir -p "$STATE_DIR"
+# ---------------------------------------------------------------- auto tiers
+echo "== auto tiers from the providers connected in Pi"
+cat > "$WORK/auto.dev.json" <<'EOF'
+{
+  "anthropic": {"models": {
+    "claude-haiku-5-5":  {"cost": {"input": 0.1, "output": 0.5}, "release_date": "2026-10-07"},
+    "claude-sonnet-5":   {"cost": {"input": 2, "output": 10}, "release_date": "2026-06-29"},
+    "claude-sonnet-5-5": {"cost": {"input": 2, "output": 10}, "release_date": "2026-09-28"},
+    "claude-opus-5-5":   {"cost": {"input": 4, "output": 20}, "release_date": "2026-09-22"}}},
+  "openai": {"models": {
+    "gpt-6-luna":           {"cost": {"input": 0.1, "output": 0.5}, "release_date": "2026-09-22"},
+    "gpt-6-sol":            {"cost": {"input": 2, "output": 10}, "release_date": "2026-09-22"},
+    "gpt-6-sol-healthcare": {"cost": {"input": 2, "output": 10}, "release_date": "2026-12-11"},
+    "gpt-6-old":            {"cost": {"input": 2, "output": 10}, "release_date": "2026-12-12", "status": "deprecated"}}},
+  "deepseek": {"models": {"deepseek-flash": {"cost": {"input": 0.15, "output": 0.6}, "release_date": "2026-08-01"}}},
+  "openrouter": {"models": {
+    "moonshotai/kimi-k2.7-code": {"cost": {"input": 0.6, "output": 3.5}, "release_date": "2026-05-01"},
+    "acme/newest":               {"cost": {"input": 1, "output": 5}, "release_date": "2026-12-01"},
+    "acme/gift":                 {"cost": {"input": 0, "output": 0}, "release_date": "2026-12-02"}}},
+  "opencode-go": {"models": {"kimi-k2.7-code": {"cost": {"input": 0.6, "output": 2.5}, "release_date": "2026-05-01"}}}
+}
+EOF
+cp "$B/models.txt" "$WORK/models.txt.bak"
+cp "$PI_CODING_AGENT_DIR/auth.json" "$WORK/auth.json.bak" 2>/dev/null || :
+# accounts <auth.json> <provider/model>...: what Pi has connected.
+accounts() {
+  local pm
+  printf '%s\n' "$1" > "$PI_CODING_AGENT_DIR/auth.json"; shift
+  : > "$B/models.txt"
+  for pm in "$@"; do printf '%s %s 1M 128K yes no\n' "${pm%%/*}" "${pm#*/}" >> "$B/models.txt"; done
+}
+auto_reset() { rm -f "$PI_PILOT_HOME/models.conf"; rm -rf "$STATE_DIR"; mkdir -p "$STATE_DIR"; rm -f "$B"/auth-*; }
+autolib() { ( export PI_PILOT_MODELS_DEV_URL="file://$WORK/auto.dev.json"; . "$REPO_DIR/lib/pi-pilot-models.sh"; "$@" ); }
+pickof() { autolib default_model "$1" ${2:+"$2"} | cut -f1; }
+claude="anthropic/claude-haiku-5-5 anthropic/claude-sonnet-5 anthropic/claude-sonnet-5-5 anthropic/claude-opus-5-5"
+
+auto_reset; accounts '{"anthropic":{"type":"oauth"}}' $claude
+check "claude only: mechanical" anthropic/claude-haiku-5-5 "$(pickof mechanical)"
+check "claude only: normal is the newest" anthropic/claude-sonnet-5-5 "$(pickof normal)"
+check "claude only: complex" anthropic/claude-opus-5-5 "$(pickof complex)"
+check "auto reason is visible" "auto-rated normal; price 2+10" "$(autolib default_model normal | cut -f2)"
+check "auto model has a tier" normal "$(autolib model_tier anthropic/claude-sonnet-5-5)"
+check "other models stay unrated" unrated "$(autolib model_tier anthropic/claude-sonnet-5)"
+check "models show lists generated tiers" yes "$(truthy grep -q 'claude-sonnet-5-5.normal' <<<"$(autolib models_main show)")"
+check "a ZDR repo gets no auto model" "" "$(pickof normal zdr)"
+
+autolib models_main set tier anthropic/claude-sonnet-5 normal >/dev/null
+check "a user rule wins" anthropic/claude-sonnet-5 "$(pickof normal)"
+autolib models_main set block 'anthropic/*' >/dev/null
+check "blocked models are never generated" "" "$(pickof normal)"
+auto_reset
+autolib models_main set tier anthropic/claude-sonnet-5-5 unrated >/dev/null
+check "a model the user left unrated is skipped" anthropic/claude-sonnet-5 "$(pickof normal)"
+autolib models_main set auto-tiers off >/dev/null
+check "auto-tiers off" "" "$(pickof normal)"
+autolib models_main set auto-tiers on >/dev/null
+check "auto-tiers on again" anthropic/claude-sonnet-5 "$(pickof normal)"
+( autolib models_main set auto-tiers maybe ) >/dev/null 2>&1; check "auto-tiers rejects other values" 64 "$?"
+
+auto_reset; accounts '{"openai-codex":{"type":"oauth"}}' openai-codex/gpt-6-luna openai-codex/gpt-6-sol openai-codex/gpt-6-sol-healthcare openai-codex/gpt-6-old
+check "subscription unknown to models.dev uses the lab's prices" openai-codex/gpt-6-luna "$(pickof mechanical)"
+check "variants and deprecated models lose" openai-codex/gpt-6-sol "$(pickof normal)"
+
+auto_reset; accounts '{"openrouter":{"type":"api_key"}}' openrouter/acme/newest openrouter/acme/gift openrouter/moonshotai/kimi-k2.7-code
+check "a model the shipped policy rates wins on any provider" openrouter/moonshotai/kimi-k2.7-code "$(pickof normal)"
+check "free models still need approval" free-unapproved "$(autolib model_tier openrouter/acme/gift)"
+
+auto_reset; accounts '{"deepseek":{"type":"api_key"}}' deepseek/deepseek-flash
+check "neighbour tier serves an empty one" deepseek/deepseek-flash "$(pickof normal)"
+auto_reset; accounts '{"anthropic":{"type":"oauth"}}' anthropic/claude-opus-5-5
+check "complex never serves a lower tier" "" "$(pickof normal)"
+
+auto_reset; accounts '{"deepseek":{"type":"api_key"},"anthropic":{"type":"oauth"}}' deepseek/deepseek-flash $claude
+check "subscriptions come before API keys" anthropic/claude-haiku-5-5 "$(pickof mechanical)"
+
+auto_reset; accounts '{"opencode-go":{"type":"api_key"},"anthropic":{"type":"oauth"}}' opencode-go/kimi-k2.7-code $claude
+check "a connected rated provider keeps its tier" opencode-go/kimi-k2.7-code "$(pickof normal)"
+echo not_ready > "$B/auth-opencode-go"; autolib catalog_ensure --refresh
+check "opencode-go listed but not connected" anthropic/claude-sonnet-5-5 "$(pickof normal)"
+
+auto_reset; accounts '{}' ollama/llama4
+check "only a local model" ollama/llama4 "$(pickof normal)"
+check "local model serves mechanical too" ollama/llama4 "$(pickof mechanical)"
+accounts '{"anthropic":{"type":"oauth"}}' ollama/llama4 $claude
+check "a new login is noticed without --refresh" anthropic/claude-sonnet-5-5 "$(pickof normal)"
+touch -t 203001010000 "$PI_CODING_AGENT_DIR/auth.json"; before=$(cat "$STATE_DIR/catalog.tsv"); echo "x y 1 1 y n" >> "$B/models.txt"
+autolib catalog_ensure
+check "a token refresh does not rebuild the catalog" "$before" "$(cat "$STATE_DIR/catalog.tsv")"
+check "no credentials in the state directory" no "$(truthy grep -rq 'key' "$STATE_DIR/auth-providers" "$STATE_DIR/auto-tiers")"
+
+auto_reset
+mv "$WORK/models.txt.bak" "$B/models.txt"
+if [ -f "$WORK/auth.json.bak" ]; then mv "$WORK/auth.json.bak" "$PI_CODING_AGENT_DIR/auth.json"; else rm -f "$PI_CODING_AGENT_DIR/auth.json"; fi
+
 echo
 echo "pass=$pass fail=$fail"
 [ "$fail" -eq 0 ]

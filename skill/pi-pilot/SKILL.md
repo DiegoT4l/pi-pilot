@@ -70,7 +70,7 @@ When in doubt about a decision, make it yourself; when in doubt about reading or
 
 Models come from every provider Pi is connected to. Run `pi-pilot models --providers` to see which providers are ready, their budgets, and any exhausted provider; `pi-pilot models` lists usable models with their tier; `pi-pilot models failover` shows the order pi-pilot will try per tier and why.
 
-Prefer letting pi-pilot choose (omit `--model`): it picks the role's tier from the policy (`~/.pi-pilot/models.conf`, shipped default: OpenCode Go tiers) and fails over automatically when a provider is exhausted. Pass `--model <provider>/<id>` only for a specific reason; an unrated model warns, a blocked or unapproved free model is refused.
+Prefer letting pi-pilot choose (omit `--model`): it picks the role's tier from the policy (`~/.pi-pilot/models.conf`; where the policy rates no connected model, from the accounts connected in Pi) and fails over automatically when a provider is exhausted. Pass `--model <provider>/<id>` only for a specific reason; an unrated model warns, a blocked or unapproved free model is refused.
 
 With data, the choice is refined. `spawn` without `--model` uses `pi-pilot models suggest <role>` when the role has enough games; otherwise the tier default. `suggest` never moves a task to a higher tier: it prints a hint. Local models come before subscriptions per `prefer-local` (default `margin 200`, see below). To see the ratings behind the choice, run `pi-pilot models --role <r>` (model, tier, elo, games, acceptance, avg_cost, runs).
 

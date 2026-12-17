@@ -8,7 +8,7 @@ Only the latest release gets security fixes. Run `pi-pilot update` to install it
 
 Do not open a public issue, pull request or discussion.
 
-[Report it privately on GitHub](https://github.com/DiegoT4l/pi-pilot/security/advisories/new). Include:
+[Report it privately on GitHub](https://github.com/t4l-corps/pi-pilot/security/advisories/new). Include:
 
 - the output of `pi-pilot version` and your OS;
 - the steps to reproduce it, as small as possible;
