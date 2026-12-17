@@ -188,10 +188,13 @@ check "wd kill summary section" yes "$(truthy grep -q '## Watchdog (limits 1s,2s
 sleep 0.5; check "wd kill terminated pi child" no "$(truthy kill -0 "$(cat "$B/child.pid" 2>/dev/null)")"
 check "wd kill .exit is 3" 3 "$(cat "$(logs)/wdkill.exit")"
 "$PW" clean wdkill --force >/dev/null 2>&1
+# The kill limit (61-119s, never whole minutes) marks this run's timer, so the stray check below
+# does not see the timers of real workers on the same machine.
+wd_kill_s=$((61 + $$ % 59))
 mode success; start_s=$(date +%s)
-"$PW" spawn wdfast $T --limits 1s,2s,30s >/dev/null 2>&1; check "wd timer does not delay a fast run (exit)" 0 "$?"
+"$PW" spawn wdfast $T --limits "1s,2s,${wd_kill_s}s" >/dev/null 2>&1; check "wd timer does not delay a fast run (exit)" 0 "$?"
 check "wd timer does not delay a fast run (time)" yes "$( [ $(( $(date +%s) - start_s )) -lt 10 ] && echo yes || echo no)"
-check "wd no stray timer sleep" no "$(truthy pgrep -f '^sleep 1800$')"
+check "wd no stray timer sleep" no "$(truthy pgrep -f "^sleep ${wd_kill_s}\$")"
 "$PW" clean wdfast --force >/dev/null 2>&1
 
 echo "== signals on a foreground run"
