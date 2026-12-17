@@ -6,7 +6,6 @@
 ### Features
 
 * **models:** use the accounts connected in Pi instead of expecting OpenCode Go ([08df1cf](https://github.com/t4l-corps/pi-pilot/commit/08df1cf2d80eb192f561e29ec6bafa8e84bcf915))
-* **models:** use the accounts connected in Pi instead of expecting OpenCode Go ([74fba6a](https://github.com/t4l-corps/pi-pilot/commit/74fba6a6aec47235a7a225dc83ad626d9f276cd4))
 
 
 ### Bug Fixes
